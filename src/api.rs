@@ -275,14 +275,17 @@ fn pending_json(row: &crate::pending::Pending) -> Value {
 }
 
 fn verified_json(line: &crate::log::LogLine) -> Value {
-    json!({
+    let mut value = json!({
         "address": line.owner,
         "name": line.name,
         "status": "registered",
         "timestamp": line.registered_at,
         "date": date_millis(line.registered_at),
-        "txHash": line.tx_id,
-    })
+    });
+    if let Some(tx) = line.display_tx() {
+        value["txHash"] = json!(tx);
+    }
+    value
 }
 
 fn canonical_search_name(raw: &str) -> String {

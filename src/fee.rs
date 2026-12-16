@@ -241,6 +241,24 @@ pub fn verify_log(
 ) -> Result<Registry, VerifyFault> {
     let mut registry = Registry::empty();
     for (index, line) in lines.iter().enumerate() {
+        if line.chain_exempt() {
+            if line.parent_root != registry.root_str() {
+                return Err(VerifyFault::Parent { index });
+            }
+            let pay = Payment {
+                tx_id: line.tx_id.clone(),
+                amount: line.amount,
+                treasury: line.treasury.clone(),
+            };
+            let next = registry
+                .apply(&line.name, &line.owner, &pay)
+                .map_err(|reject| VerifyFault::Reject { index, reject })?;
+            if next.root_str() != line.child_root {
+                return Err(VerifyFault::Child { index });
+            }
+            registry = next;
+            continue;
+        }
         let spend = observed.get(&line.tx_id).ok_or_else(|| VerifyFault::Missing {
             index,
             tx_id: line.tx_id.clone(),
@@ -257,17 +275,19 @@ pub fn verify_log(
                 tx_id: line.tx_id.clone(),
             });
         }
-        if !name_committed(&spend.names, &line.name) {
-            return Err(VerifyFault::NameNotCommitted {
-                index,
-                name: line.name.clone(),
-            });
-        }
-        if !paid_by(&spend.payers, &line.owner) {
-            return Err(VerifyFault::NotFromOwner {
-                index,
-                owner: line.owner.clone(),
-            });
+        if !line.legacy {
+            if !name_committed(&spend.names, &line.name) {
+                return Err(VerifyFault::NameNotCommitted {
+                    index,
+                    name: line.name.clone(),
+                });
+            }
+            if !paid_by(&spend.payers, &line.owner) {
+                return Err(VerifyFault::NotFromOwner {
+                    index,
+                    owner: line.owner.clone(),
+                });
+            }
         }
         if spend.amount < line.amount {
             return Err(VerifyFault::ChainUnderpaid {
@@ -396,10 +416,12 @@ mod tests {
             name: "ab.nock".into(),
             owner: "alice".into(),
             tx_id: "tx1".into(),
+            source_tx: String::new(),
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: "ignored-until-the-chain-check-passes".into(),
             registered_at: 0,
+            legacy: false,
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(0, &["ab.nock"]));
@@ -453,10 +475,12 @@ mod tests {
             name: "ab.nock".into(),
             owner: "mallory".into(),
             tx_id: "tx1".into(),
+            source_tx: String::new(),
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: Registry::empty().root_str(),
             registered_at: 0,
+            legacy: false,
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(327_680_000, &["ab.nock"]));
@@ -471,10 +495,12 @@ mod tests {
             name: "ab.nock".into(),
             owner: "alice".into(),
             tx_id: "tx1".into(),
+            source_tx: String::new(),
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: Registry::empty().root_str(),
             registered_at: 0,
+            legacy: false,
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(327_680_000, &["ab.nock"]));
@@ -489,10 +515,12 @@ mod tests {
             name: "ab.nock".into(),
             owner: "alice".into(),
             tx_id: "tx1".into(),
+            source_tx: String::new(),
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: Registry::empty().root_str(),
             registered_at: 0,
+            legacy: false,
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(327_680_000, &["other.nock"]));

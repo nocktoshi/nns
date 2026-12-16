@@ -56,7 +56,7 @@ pub fn load_config() -> Config {
 /// `--version` and `--help` exit before the registrar boots.
 pub fn handle_early_cli() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("verify") {
+    if matches!(args.first().map(String::as_str), Some("verify" | "import")) {
         return false;
     }
     let mut show_help = false;
@@ -77,6 +77,7 @@ nns {VERSION} — Nockchain Name Service registrar
 
 Usage:
   nns                         Run the registrar
+  nns import [log]            Copy api.nocknames.com/verified into a log
   nns verify <log> <endpoint> Re-check every log tx id against a Nockchain node
   nns --version, -V           Print version and exit
   nns --help, -h              Print this help and exit
@@ -98,6 +99,7 @@ pub mod admission;
 pub mod api;
 pub mod chain;
 pub mod fee;
+pub mod import;
 pub mod log;
 pub mod pending;
 pub mod registry;

@@ -390,10 +390,12 @@ impl AppState {
             name: name.to_string(),
             owner: owner.to_string(),
             tx_id: tx_id.to_string(),
+            source_tx: String::new(),
             amount: observed.spend.amount,
             treasury: TREASURY.to_string(),
             child_root: next.root_str(),
             registered_at,
+            legacy: false,
         };
         log::append(&inner.log_path, &line)
             .map_err(|err| RegisterError::Store(err.to_string()))?;

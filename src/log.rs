@@ -15,12 +15,37 @@ pub struct LogLine {
     pub name: String,
     pub owner: String,
     pub tx_id: String,
+    /// Chain tx id to show for a legacy row. Empty when `tx_id` itself is that id.
+    #[serde(default)]
+    pub source_tx: String,
     pub amount: u64,
     pub treasury: String,
     pub child_root: String,
     /// Unix milliseconds when the name became registered. Older lines omit it.
     #[serde(default)]
     pub registered_at: u64,
+    /// Copied from the Cloudflare `/verified` list. Those rows are trusted and
+    /// are not reloaded from Nockchain. New registrations leave this false.
+    #[serde(default)]
+    pub legacy: bool,
+}
+
+impl LogLine {
+    /// A name taken from the previous registrar. It has no chain check.
+    pub fn chain_exempt(&self) -> bool {
+        self.legacy
+    }
+
+    pub fn display_tx(&self) -> Option<&str> {
+        let shown = if !self.source_tx.is_empty() {
+            self.source_tx.as_str()
+        } else if self.tx_id.starts_with("legacy:") {
+            ""
+        } else {
+            self.tx_id.as_str()
+        };
+        if shown.is_empty() { None } else { Some(shown) }
+    }
 }
 
 #[derive(Debug)]
