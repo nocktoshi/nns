@@ -16,6 +16,10 @@ use tower::ServiceExt;
 
 const SHORT: u64 = 327_680_000;
 const MID: u64 = 32_768_000;
+const ALICE: &str = "aaaa11111111111111111111111111111111111111111111111111";
+const BOB: &str = "bbbb11111111111111111111111111111111111111111111111111";
+const CAROL: &str = "cccc11111111111111111111111111111111111111111111111111";
+const MALLORY: &str = "dddd11111111111111111111111111111111111111111111111111";
 
 fn spend(
     tx_id: &str,
@@ -54,13 +58,29 @@ async fn call(app: axum::Router, request: Request<Body>) -> (StatusCode, Value) 
     (status, value)
 }
 
-fn post(body: Value) -> Request<Body> {
+fn post_json(path: &str, body: Value) -> Request<Body> {
     Request::builder()
         .method("POST")
-        .uri("/register")
+        .uri(path)
         .header("content-type", "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap()
+}
+
+fn reserve(name: &str, address: &str) -> Request<Body> {
+    post_json("/register", json!({"name": name, "address": address}))
+}
+
+fn confirm(name: &str, address: &str) -> Request<Body> {
+    post_json("/verify", json!({"name": name, "address": address}))
+}
+
+async fn finalize(router: axum::Router, name: &str, address: &str) -> (StatusCode, Value) {
+    let (status, body) = call(router.clone(), reserve(name, address)).await;
+    if status != StatusCode::OK {
+        return (status, body);
+    }
+    call(router, confirm(name, address)).await
 }
 
 fn get(path: &str) -> Request<Body> {
@@ -74,9 +94,9 @@ fn paid_chain() -> ChainView {
     ChainView::scripted(
         100,
         [
-            spend("tx1", SHORT, Some(50), &["alice"], "ab.nock"),
-            spend("tx2", MID, Some(50), &["bob"], "abcde.nock"),
-            spend("tx3", SHORT, Some(50), &["carol"], "ab.nock"),
+            spend("tx1", SHORT, Some(50), &[ALICE], "ab.nock"),
+            spend("tx2", MID, Some(50), &[BOB], "abcde.nock"),
+            spend("tx3", SHORT, Some(50), &[CAROL], "ab.nock"),
         ],
     )
 }
@@ -86,59 +106,39 @@ async fn unpaid_and_unfinal_requests_do_not_change_the_registry() {
     let dir = tempfile::tempdir().unwrap();
     let unpaid = app(
         dir.path(),
-        ChainView::scripted(100, [spend("tx1", SHORT - 1, Some(50), &["alice"], "ab.nock")]),
+        ChainView::scripted(100, [spend("tx1", SHORT - 1, Some(50), &[ALICE], "ab.nock")]),
     )
     .await;
-    let (status, body) = call(
-        unpaid,
-        post(json!({"name": "ab.nock", "owner": "alice", "tx_id": "tx1"})),
-    )
-    .await;
+    let (status, body) = finalize(unpaid, "ab.nock", ALICE).await;
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
     assert_eq!(body["error"], "underpaid");
     assert_eq!(body["amount"], SHORT - 1);
 
     let pending = app(
         dir.path(),
-        ChainView::scripted(100, [spend("tx1", SHORT, None, &["alice"], "ab.nock")]),
+        ChainView::scripted(100, [spend("tx1", SHORT, None, &[ALICE], "ab.nock")]),
     )
     .await;
-    let (status, body) = call(
-        pending,
-        post(json!({"name": "ab.nock", "owner": "alice", "tx_id": "tx1"})),
-    )
-    .await;
+    let (status, body) = finalize(pending, "ab.nock", ALICE).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "payment is not in a block");
 
     let young = app(
         dir.path(),
-        ChainView::scripted(59, [spend("tx1", SHORT, Some(50), &["alice"], "ab.nock")]),
+        ChainView::scripted(59, [spend("tx1", SHORT, Some(50), &[ALICE], "ab.nock")]),
     )
     .await;
-    let (status, body) = call(
-        young,
-        post(json!({"name": "ab.nock", "owner": "alice", "tx_id": "tx1"})),
-    )
-    .await;
+    let (status, body) = finalize(young, "ab.nock", ALICE).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "payment is not final");
 
     let missing = app(dir.path(), ChainView::scripted(100, [])).await;
-    let (status, body) = call(
-        missing,
-        post(json!({"name": "ab.nock", "owner": "alice", "tx_id": "tx1"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["error"], "payment not found");
+    let (status, body) = finalize(missing, "ab.nock", ALICE).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "Payment not found");
 
     let closed = app(dir.path(), ChainView::closed()).await;
-    let (status, _) = call(
-        closed,
-        post(json!({"name": "ab.nock", "owner": "alice", "tx_id": "tx1"})),
-    )
-    .await;
+    let (status, _) = finalize(closed, "ab.nock", ALICE).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
     let (status, body) = call(
@@ -161,51 +161,36 @@ async fn a_buried_payment_registers_and_a_forged_amount_fails_the_verifier() {
         .unwrap();
     let router = api::router(state.clone());
 
-    let (status, body) = call(
-        router.clone(),
-        post(json!({"name": "ab.nock", "owner": "alice", "tx_id": "tx1"})),
-    )
-    .await;
+    let (status, body) = finalize(router.clone(), "ab.nock", ALICE).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["root"], "4988141286923142043");
-    assert_eq!(body["tx_id"], "tx1");
-    assert_eq!(body["fee"], SHORT);
-
-    let (status, body) = call(
-        router.clone(),
-        post(json!({"name": "abcde.nock", "owner": "bob", "tx_id": "tx2"})),
-    )
-    .await;
+    assert_eq!(body["registration"]["txHash"], "tx1");
+    assert_eq!(body["registration"]["address"], ALICE);
+    let (status, body) = call(router.clone(), get("/status")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["root"], "14075092516201836365");
+    assert_eq!(body["root"], "10213580505424248377");
 
-    let (status, stolen) = call(
-        router.clone(),
-        post(json!({"name": "abcd.nock", "owner": "carol", "tx_id": "tx1"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(stolen["error"], "payment does not commit this name");
-
-    let (status, reused) = call(
-        router.clone(),
-        post(json!({"name": "ab.nock", "owner": "alice", "tx_id": "tx1"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(reused["error"], "payment reused");
-
-    let (status, taken) = call(
-        router.clone(),
-        post(json!({"name": "ab.nock", "owner": "carol", "tx_id": "tx3"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(taken["error"], "name taken");
-
-    let (status, owner) = call(router.clone(), get("/resolve/ab.nock")).await;
+    let (status, body) = finalize(router.clone(), "abcde.nock", BOB).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(owner["owner"], "alice");
+    assert_eq!(body["registration"]["txHash"], "tx2");
+    let (status, body) = call(router.clone(), get("/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["root"], "7992703001843000324");
+
+    let (status, stolen) = finalize(router.clone(), "abcd.nock", CAROL).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(stolen["error"], "Payment not found");
+
+    let (status, reused) = call(router.clone(), reserve("ab.nock", ALICE)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(reused["error"], "Name already registered");
+
+    let (status, taken) = call(router.clone(), reserve("ab.nock", CAROL)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(taken["error"], "Name already registered");
+
+    let (status, owner) = call(router.clone(), get("/resolve?name=ab.nock")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(owner["address"], ALICE);
 
     let (status, lines) = call(router.clone(), get("/log")).await;
     assert_eq!(status, StatusCode::OK);
@@ -226,29 +211,29 @@ async fn a_buried_payment_registers_and_a_forged_amount_fails_the_verifier() {
         .await
         .unwrap();
     let entry = rebooted.lookup("abcde.nock").unwrap().unwrap();
-    assert_eq!(entry.owner, "bob");
-    assert_eq!(rebooted.root().unwrap(), "14075092516201836365");
+    assert_eq!(entry.owner, BOB);
+    assert_eq!(rebooted.root().unwrap(), "7992703001843000324");
 
     let published = rebooted.lines().unwrap();
     let mut observed = HashMap::new();
     observed.insert(
         "tx1".into(),
-        spend("tx1", SHORT, Some(50), &["alice"], "ab.nock"),
+        spend("tx1", SHORT, Some(50), &[ALICE], "ab.nock"),
     );
     observed.insert(
         "tx2".into(),
-        spend("tx2", MID, Some(50), &["bob"], "abcde.nock"),
+        spend("tx2", MID, Some(50), &[BOB], "abcde.nock"),
     );
     let checked = fee::verify_log(&published, &observed, 100, fee::FINALITY_DEPTH).unwrap();
-    assert_eq!(checked.root_str(), "14075092516201836365");
+    assert_eq!(checked.root_str(), "7992703001843000324");
 
-    observed.insert("tx1".into(), spend("tx1", 0, Some(50), &["alice"], "ab.nock"));
+    observed.insert("tx1".into(), spend("tx1", 0, Some(50), &[ALICE], "ab.nock"));
     let fault = fee::verify_log(&published, &observed, 100, fee::FINALITY_DEPTH).unwrap_err();
     assert!(matches!(fault, VerifyFault::ChainUnderpaid { .. }));
 
     observed.insert(
         "tx1".into(),
-        spend("tx1", SHORT, Some(50), &["mallory"], "ab.nock"),
+        spend("tx1", SHORT, Some(50), &[MALLORY], "ab.nock"),
     );
     let fault = fee::verify_log(&published, &observed, 100, fee::FINALITY_DEPTH).unwrap_err();
     assert!(matches!(fault, VerifyFault::NotFromOwner { .. }));
@@ -259,42 +244,34 @@ async fn a_stranger_cannot_claim_a_paid_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let router = app(
         dir.path(),
-        ChainView::scripted(100, [spend("tx1", SHORT, Some(50), &["alice"], "ab.nock")]),
+        ChainView::scripted(100, [spend("tx1", SHORT, Some(50), &[ALICE], "ab.nock")]),
     )
     .await;
-    let (status, body) = call(
-        router.clone(),
-        post(json!({"name": "ab.nock", "owner": "mallory", "tx_id": "tx1"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["error"], "payment is not from the owner");
+    let (status, body) = call(router.clone(), confirm("ab.nock", MALLORY)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "No pending registration found");
 
-    let (status, missing) = call(router.clone(), get("/resolve/ab.nock")).await;
+    let (status, body) = finalize(router.clone(), "ab.nock", MALLORY).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "Payment not found");
+
+    let (status, missing) = call(router.clone(), get("/resolve?name=ab.nock")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(missing["error"], "name not registered");
+    assert_eq!(missing["error"], "Name not registered");
 
-    let (status, body) = call(
-        router,
-        post(json!({"name": "ab.nock", "owner": "alice", "tx_id": "tx1"})),
-    )
-    .await;
+    let (status, held) = call(router, reserve("ab.nock", ALICE)).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["owner"], "alice");
-    assert_eq!(body["root"], "4988141286923142043");
+    assert_eq!(held["address"], MALLORY);
+    assert_eq!(held["status"], "pending");
 }
 
 #[tokio::test]
 async fn empty_owner_and_bad_name_never_reach_the_chain() {
     let dir = tempfile::tempdir().unwrap();
     let router = app(dir.path(), ChainView::closed()).await;
-    let (status, body) = call(
-        router.clone(),
-        post(json!({"name": "ab.nock", "owner": "  ", "tx_id": "tx1"})),
-    )
-    .await;
+    let (status, body) = call(router.clone(), reserve("ab.nock", "  ")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "owner is empty");
+    assert_eq!(body["error"], "Invalid blockchain address");
 
     let (status, body) = call(router.clone(), get("/fee/ab.nock")).await;
     assert_eq!(status, StatusCode::OK);
@@ -317,17 +294,13 @@ async fn a_reorg_that_removes_the_fee_stops_the_registrar() {
     .await
     .unwrap();
     let router = api::router(state.clone());
-    let (status, _) = call(
-        router.clone(),
-        post(json!({"name": "ab.nock", "owner": "alice", "tx_id": "tx1"})),
-    )
-    .await;
+    let (status, _) = finalize(router.clone(), "ab.nock", ALICE).await;
     assert_eq!(status, StatusCode::OK);
 
     chain.revise("tx1", 0, Some(50));
     state.reconcile().await.unwrap();
 
-    let (status, body) = call(router, get("/resolve/ab.nock")).await;
+    let (status, body) = call(router, get("/resolve?name=ab.nock")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(body["error"].as_str().unwrap().contains("chain paid 0"));
 }
@@ -341,16 +314,12 @@ async fn a_log_the_chain_rejects_does_not_boot() {
         .await
         .unwrap();
     let router = api::router(state);
-    let (status, _) = call(
-        router,
-        post(json!({"name": "ab.nock", "owner": "alice", "tx_id": "tx1"})),
-    )
-    .await;
+    let (status, _) = finalize(router, "ab.nock", ALICE).await;
     assert_eq!(status, StatusCode::OK);
 
     match AppState::boot(
         path,
-        ChainView::scripted(100, [spend("tx1", 0, Some(50), &["alice"], "ab.nock")]),
+        ChainView::scripted(100, [spend("tx1", 0, Some(50), &[ALICE], "ab.nock")]),
         fee::FINALITY_DEPTH,
     )
     .await
@@ -358,6 +327,80 @@ async fn a_log_the_chain_rejects_does_not_boot() {
         Err(err) => assert!(err.to_string().contains("chain paid 0"), "{err}"),
         Ok(_) => panic!("a log the chain rejects must not boot"),
     }
+}
+
+#[tokio::test]
+async fn the_public_resolver_matches_api_nocknames() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = app(
+        dir.path(),
+        ChainView::scripted(100, [spend("tx1", SHORT, Some(50), &[ALICE], "ab.nock")]),
+    )
+    .await;
+
+    let (status, body) = call(router.clone(), get("/resolve")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "Missing address or name parameter");
+
+    let (status, body) = call(router.clone(), get("/resolve?name=Ab.nock")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "Invalid name format");
+
+    let (status, body) = call(router.clone(), get("/search?name=ab")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["name"], "ab.nock");
+    assert_eq!(body["price"], 5000);
+    assert_eq!(body["status"], "available");
+    assert!(body["owner"].is_null());
+
+    let (status, body) = call(router.clone(), get("/search?name=abcdefghij")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["price"], 100);
+
+    let (status, reserved) = call(router.clone(), reserve("ab.nock", ALICE)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reserved["status"], "pending");
+    assert!(reserved.get("timestamp").is_none());
+
+    let (status, again) = call(router.clone(), reserve("ab.nock", BOB)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["address"], ALICE);
+    assert!(again.get("timestamp").is_some());
+
+    let (status, body) = call(router.clone(), get("/search?name=ab.nock")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "pending");
+    assert_eq!(body["owner"], ALICE);
+
+    let (status, body) = call(router.clone(), get("/pending")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["name"], "ab.nock");
+
+    let reserved_at = again["timestamp"].as_u64().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (status, body) = finalize(router.clone(), "ab.nock", ALICE).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["message"], "Registration successful!");
+    assert_eq!(body["registration"]["txHash"], "tx1");
+    assert_eq!(body["registration"]["status"], "registered");
+    assert!(body["registration"]["timestamp"].as_u64().unwrap() > reserved_at);
+
+    let (status, body) = call(router.clone(), get("/resolve?name=ab.nock")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["address"], ALICE);
+
+    let (status, body) = call(
+        router.clone(),
+        get(&format!("/resolve?address={ALICE}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["name"], "ab.nock");
+
+    let (status, body) = call(router, get("/verified")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["txHash"], "tx1");
+    assert!(body[0]["date"].as_str().unwrap().ends_with('Z'));
 }
 
 #[tokio::test]

@@ -96,6 +96,24 @@ pub fn fee(name: &str) -> Option<u64> {
     })
 }
 
+/// Whole NOCK, the unit `GET /search` returns. `65536` nicks = 1 NOCK.
+pub fn price_nock(name: &str) -> u64 {
+    let label = name
+        .strip_suffix(".nock")
+        .or_else(|| name.strip_suffix(".NOCK"))
+        .unwrap_or(name);
+    let n = label.len();
+    if n == 0 {
+        0
+    } else if n >= 10 {
+        100
+    } else if n >= 5 {
+        500
+    } else {
+        5_000
+    }
+}
+
 impl Registry {
     pub fn empty() -> Self {
         Self::default()

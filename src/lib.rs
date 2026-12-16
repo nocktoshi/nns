@@ -99,5 +99,6 @@ pub mod api;
 pub mod chain;
 pub mod fee;
 pub mod log;
+pub mod pending;
 pub mod registry;
 pub mod state;

@@ -18,6 +18,9 @@ pub struct LogLine {
     pub amount: u64,
     pub treasury: String,
     pub child_root: String,
+    /// Unix milliseconds when the name became registered. Older lines omit it.
+    #[serde(default)]
+    pub registered_at: u64,
 }
 
 #[derive(Debug)]

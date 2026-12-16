@@ -5,15 +5,19 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crate::chain::{ChainView, ObserveError};
 use crate::fee::{self, buried};
 use crate::log::{self, LogLine, ReplayError};
+use crate::pending::{self, Pending};
 use crate::registry::{self, Entry, Payment, Reject, TREASURY};
 
 #[derive(Debug)]
 pub enum BootError {
     Replay(ReplayError),
     Chain(String),
+    Pending(String),
 }
 
 impl std::fmt::Display for BootError {
@@ -21,6 +25,7 @@ impl std::fmt::Display for BootError {
         match self {
             Self::Replay(err) => write!(f, "{err}"),
             Self::Chain(err) => write!(f, "{err}"),
+            Self::Pending(err) => write!(f, "{err}"),
         }
     }
 }
@@ -35,8 +40,18 @@ struct Inner {
     registry: crate::registry::Registry,
     lines: Vec<LogLine>,
     log_path: PathBuf,
+    pending_path: PathBuf,
+    pending: Vec<Pending>,
     /// Set when the log no longer matches the chain. Reads and writes stop.
     halt: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Reservation {
+    pub address: String,
+    pub name: String,
+    pub timestamp: u64,
+    pub fresh: bool,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -49,6 +64,7 @@ pub struct Registered {
     pub root: String,
     pub fee: u64,
     pub amount: u64,
+    pub registered_at: u64,
 }
 
 #[derive(Debug)]
@@ -68,6 +84,8 @@ impl AppState {
     ) -> Result<SharedState, BootError> {
         let lines = log::load(&log_path).map_err(BootError::Replay)?;
         let registry = log::replay(&lines).map_err(BootError::Replay)?;
+        let pending_path = pending::path_for(&log_path);
+        let pending = pending::load(&pending_path).map_err(BootError::Pending)?;
         if !chain.is_closed() {
             let loaded = chain
                 .load_spends(&lines)
@@ -81,6 +99,8 @@ impl AppState {
                 registry,
                 lines,
                 log_path,
+                pending_path,
+                pending,
                 halt: None,
             }),
             chain,
@@ -167,14 +187,133 @@ impl AppState {
         Ok(self.lock()?.registry.lookup(name.trim()).cloned())
     }
 
+    /// Reserve `name` for `address`. A second call returns the original reservation.
+    pub fn reserve(&self, address: &str, name: &str) -> Result<Reservation, RegisterError> {
+        self.unavailable()?;
+        let address = address.trim();
+        let name = name.trim();
+        if !valid_address(address) {
+            return Err(RegisterError::BadRequest("Invalid blockchain address"));
+        }
+        if registry::stem(name).is_none() {
+            return Err(RegisterError::BadRequest(
+                "Name must be alphanumeric lowercase and end with .nock",
+            ));
+        }
+        let mut inner = self.lock()?;
+        if let Some(reason) = inner.halt.clone() {
+            return Err(RegisterError::Unavailable(reason));
+        }
+        if inner.registry.lookup(name).is_some() {
+            return Err(RegisterError::BadRequest("Name already registered"));
+        }
+        if let Some(existing) = inner.pending.iter().find(|row| row.name == name) {
+            return Ok(Reservation {
+                address: existing.address.clone(),
+                name: existing.name.clone(),
+                timestamp: existing.timestamp,
+                fresh: false,
+            });
+        }
+        let timestamp = now_ms();
+        inner.pending.push(Pending {
+            address: address.to_string(),
+            name: name.to_string(),
+            timestamp,
+        });
+        pending::save(&inner.pending_path, &inner.pending)
+            .map_err(|err| RegisterError::Store(err.to_string()))?;
+        Ok(Reservation {
+            address: address.to_string(),
+            name: name.to_string(),
+            timestamp,
+            fresh: true,
+        })
+    }
+
+    /// Finalize a reservation once a buried treasury spend commits the name.
+    pub async fn verify(&self, address: &str, name: &str) -> Result<Registered, RegisterError> {
+        self.unavailable()?;
+        let address = address.trim();
+        let name = name.trim();
+        let pending = {
+            let inner = self.lock()?;
+            inner
+                .pending
+                .iter()
+                .find(|row| row.name == name && row.address == address)
+                .cloned()
+                .ok_or(RegisterError::BadRequest("No pending registration found"))?
+        };
+        let due = registry::fee(name).ok_or(RegisterError::BadRequest(
+            "Name must be alphanumeric lowercase and end with .nock",
+        ))?;
+        if self.chain.is_closed() {
+            return Err(RegisterError::Unavailable(
+                "chain endpoint is not configured".into(),
+            ));
+        }
+        let found = self
+            .chain
+            .candidates(address, name, pending.timestamp)
+            .await
+            .map_err(|err| match err {
+                ObserveError::NotFound => {
+                    RegisterError::BadRequest("Payment not found")
+                }
+                ObserveError::Unavailable(msg) => RegisterError::Unavailable(msg),
+            })?;
+        if let Some(hit) = found.iter().find(|hit| {
+            hit.spend
+                .block_height
+                .is_some_and(|height| buried(hit.tip, height, self.finality_depth))
+                && hit.spend.amount >= due
+        }) {
+            let registered = self
+                .register(name, address, &hit.spend.tx_id, now_ms())
+                .await?;
+            self.drop_pending(name)?;
+            return Ok(registered);
+        }
+        if found.iter().any(|hit| {
+            hit.spend
+                .block_height
+                .is_some_and(|height| !buried(hit.tip, height, self.finality_depth))
+                && hit.spend.amount >= due
+        }) {
+            return Err(RegisterError::Conflict("payment is not final"));
+        }
+        if found
+            .iter()
+            .any(|hit| hit.spend.block_height.is_none() && hit.spend.amount >= due)
+        {
+            return Err(RegisterError::Conflict("payment is not in a block"));
+        }
+        if let Some(hit) = found.iter().max_by_key(|hit| hit.spend.amount) {
+            if hit.spend.amount < due {
+                return Err(RegisterError::Underpaid {
+                    fee: due,
+                    amount: hit.spend.amount,
+                });
+            }
+        }
+        Err(RegisterError::BadRequest("Payment not found"))
+    }
+
+    pub fn pending_rows(&self) -> Result<Vec<Pending>, RegisterError> {
+        self.unavailable()?;
+        Ok(self.lock()?.pending.clone())
+    }
+
     /// Accept a registration only after a confirmed treasury spend covers the fee
     /// and the owner is one of the identities that authorized that spend.
     /// The kernel sees the chain sum and the pinned treasury address.
-    pub async fn register(
+    async fn register(
         &self,
         name: &str,
         owner: &str,
         tx_id: &str,
+        registered_at: u64,
     ) -> Result<Registered, RegisterError> {
         self.unavailable()?;
         let name = name.trim();
@@ -254,6 +393,7 @@ impl AppState {
             amount: observed.spend.amount,
             treasury: TREASURY.to_string(),
             child_root: next.root_str(),
+            registered_at,
         };
         log::append(&inner.log_path, &line)
             .map_err(|err| RegisterError::Store(err.to_string()))?;
@@ -264,9 +404,34 @@ impl AppState {
             root: next.root_str(),
             fee: due,
             amount: observed.spend.amount,
+            registered_at,
         };
         inner.registry = next;
         inner.lines.push(line);
         Ok(registered)
     }
+
+    fn drop_pending(&self, name: &str) -> Result<(), RegisterError> {
+        let mut inner = self.lock()?;
+        inner.pending.retain(|row| row.name != name);
+        pending::save(&inner.pending_path, &inner.pending)
+            .map_err(|err| RegisterError::Store(err.to_string()))
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Base58, long enough to be a Nockchain address. The live registrar rejects
+/// short strings and anything outside the base58 alphabet.
+fn valid_address(address: &str) -> bool {
+    let n = address.len();
+    (32..=128).contains(&n)
+        && address
+            .bytes()
+            .all(|byte| matches!(byte, b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z'))
 }

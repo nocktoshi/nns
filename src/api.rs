@@ -1,7 +1,7 @@
 //! HTTP registrar. Reads come from the kernel state. A registration is
 //! refused here until the chain lookup says the fee is paid and final.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,11 +17,16 @@ pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/status", get(status))
-        .route("/resolve/:name", get(resolve))
+        .route("/resolve", get(resolve_query))
+        .route("/resolve/:name", get(resolve_path))
+        .route("/search", get(search))
+        .route("/pending", get(pending))
+        .route("/verified", get(verified))
         .route("/fee/:name", get(fee_of))
         .route("/log", get(log_lines))
         .route("/admission", get(admission_status))
         .route("/register", post(register))
+        .route("/verify", post(verify))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -72,32 +77,232 @@ fn status_body(state: &AppState) -> Result<Value, String> {
     }))
 }
 
-async fn resolve(
+#[derive(Deserialize)]
+struct LookupQuery {
+    name: Option<String>,
+    address: Option<String>,
+}
+
+async fn resolve_query(
+    State(state): State<SharedState>,
+    Query(query): Query<LookupQuery>,
+) -> (StatusCode, Json<Value>) {
+    let address = blank_to_none(query.address);
+    let name = blank_to_none(query.name);
+    if let Some(address) = address {
+        return resolve_address(&state, &address);
+    }
+    if let Some(name) = name {
+        return resolve_name(&state, &name);
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "Missing address or name parameter" })),
+    )
+}
+
+async fn resolve_path(
     State(state): State<SharedState>,
     Path(name): Path<String>,
 ) -> (StatusCode, Json<Value>) {
-    match state.lookup(&name) {
-        Ok(Some(entry)) => (
-            StatusCode::OK,
-            Json(json!({
-                "name": entry.name,
-                "owner": entry.owner,
-                "tx_id": entry.tx_id,
-            })),
-        ),
+    resolve_name(&state, &name)
+}
+
+fn resolve_name(state: &AppState, name: &str) -> (StatusCode, Json<Value>) {
+    let name = name.trim();
+    if registry::stem(name).is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid name format" })),
+        );
+    }
+    match state.lookup(name) {
+        Ok(Some(entry)) => (StatusCode::OK, Json(json!({ "address": entry.owner }))),
         Ok(None) => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "name not registered" })),
+            Json(json!({ "error": "Name not registered" })),
         ),
-        Err(RegisterError::Unavailable(msg)) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": msg })),
-        ),
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "registry lock poisoned" })),
-        ),
+        Err(err) => error_response(err),
     }
+}
+
+fn resolve_address(state: &AppState, address: &str) -> (StatusCode, Json<Value>) {
+    match oldest_name(state, address) {
+        Ok(Some(name)) => (StatusCode::OK, Json(json!({ "name": name }))),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Address not registered" })),
+        ),
+        Err(err) => error_response(err),
+    }
+}
+
+fn oldest_name(state: &AppState, address: &str) -> Result<Option<String>, RegisterError> {
+    let lines = state.lines()?;
+    Ok(lines
+        .into_iter()
+        .find(|line| line.owner == address)
+        .map(|line| line.name))
+}
+
+async fn search(
+    State(state): State<SharedState>,
+    Query(query): Query<LookupQuery>,
+) -> (StatusCode, Json<Value>) {
+    let address = blank_to_none(query.address);
+    let name = blank_to_none(query.name);
+    if let Some(address) = address {
+        return search_address(&state, &address);
+    }
+    if let Some(name) = name {
+        return search_name(&state, &name);
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "Missing search parameter" })),
+    )
+}
+
+fn search_name(state: &AppState, raw: &str) -> (StatusCode, Json<Value>) {
+    let name = canonical_search_name(raw);
+    let price = registry::price_nock(&name);
+    let lines = match state.lines() {
+        Ok(lines) => lines,
+        Err(err) => return error_response(err),
+    };
+    if let Some(line) = lines.iter().find(|line| line.name == name) {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "name": name,
+                "price": price,
+                "status": "registered",
+                "owner": line.owner,
+                "registeredAt": line.registered_at,
+            })),
+        );
+    }
+    let pending = match state.pending_rows() {
+        Ok(rows) => rows,
+        Err(err) => return error_response(err),
+    };
+    if let Some(row) = pending.iter().find(|row| row.name == name) {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "name": name,
+                "price": price,
+                "status": "pending",
+                "owner": row.address,
+                "registeredAt": row.timestamp,
+            })),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "name": name,
+            "price": price,
+            "status": "available",
+            "owner": null,
+            "registeredAt": null,
+        })),
+    )
+}
+
+fn search_address(state: &AppState, address: &str) -> (StatusCode, Json<Value>) {
+    let lines = match state.lines() {
+        Ok(lines) => lines,
+        Err(err) => return error_response(err),
+    };
+    let pending = match state.pending_rows() {
+        Ok(rows) => rows,
+        Err(err) => return error_response(err),
+    };
+    let mut verified: Vec<_> = lines
+        .into_iter()
+        .filter(|line| line.owner == address)
+        .collect();
+    verified.sort_by(|left, right| right.registered_at.cmp(&left.registered_at));
+    let mut waiting: Vec<_> = pending
+        .into_iter()
+        .filter(|row| row.address == address)
+        .collect();
+    waiting.sort_by(|left, right| right.timestamp.cmp(&left.timestamp));
+    (
+        StatusCode::OK,
+        Json(json!({
+            "address": address,
+            "pending": waiting.iter().map(pending_json).collect::<Vec<_>>(),
+            "verified": verified.iter().map(verified_json).collect::<Vec<_>>(),
+        })),
+    )
+}
+
+async fn pending(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
+    match state.pending_rows() {
+        Ok(mut rows) => {
+            rows.sort_by(|left, right| right.timestamp.cmp(&left.timestamp));
+            (
+                StatusCode::OK,
+                Json(Value::Array(rows.iter().map(pending_json).collect())),
+            )
+        }
+        Err(err) => error_response(err),
+    }
+}
+
+async fn verified(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
+    match state.lines() {
+        Ok(mut lines) => {
+            lines.sort_by(|left, right| right.registered_at.cmp(&left.registered_at));
+            (
+                StatusCode::OK,
+                Json(Value::Array(lines.iter().map(verified_json).collect())),
+            )
+        }
+        Err(err) => error_response(err),
+    }
+}
+
+fn pending_json(row: &crate::pending::Pending) -> Value {
+    json!({
+        "address": row.address,
+        "name": row.name,
+        "status": "pending",
+        "timestamp": row.timestamp,
+    })
+}
+
+fn verified_json(line: &crate::log::LogLine) -> Value {
+    json!({
+        "address": line.owner,
+        "name": line.name,
+        "status": "registered",
+        "timestamp": line.registered_at,
+        "date": date_millis(line.registered_at),
+        "txHash": line.tx_id,
+    })
+}
+
+fn canonical_search_name(raw: &str) -> String {
+    let name = raw.trim();
+    if name.len() >= 5 && name.to_ascii_lowercase().ends_with(".nock") {
+        name.to_string()
+    } else {
+        format!("{name}.nock")
+    }
+}
+
+fn blank_to_none(value: Option<String>) -> Option<String> {
+    value.and_then(|text| {
+        let text = text.trim();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        }
+    })
 }
 
 fn halted(state: &AppState) -> Option<String> {
@@ -138,42 +343,134 @@ async fn admission_status() -> Json<admission::Admission> {
 
 #[derive(Deserialize)]
 struct RegisterBody {
-    name: String,
-    owner: String,
-    tx_id: String,
+    address: Option<String>,
+    name: Option<String>,
 }
 
 async fn register(
     State(state): State<SharedState>,
-    Json(body): Json<RegisterBody>,
+    body: Result<Json<RegisterBody>, axum::extract::rejection::JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
-    match state.register(&body.name, &body.owner, &body.tx_id).await {
+    let Ok(Json(body)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Missing address or name" })),
+        );
+    };
+    let (Some(address), Some(name)) = (body.address, body.name) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Missing address or name" })),
+        );
+    };
+    match state.reserve(&address, &name) {
+        Ok(row) => {
+            let mut value = json!({
+                "address": row.address,
+                "name": row.name,
+                "status": "pending",
+            });
+            if !row.fresh {
+                value["timestamp"] = json!(row.timestamp);
+            }
+            (StatusCode::OK, Json(value))
+        }
+        Err(err) => error_response(err),
+    }
+}
+
+async fn verify(
+    State(state): State<SharedState>,
+    body: Result<Json<RegisterBody>, axum::extract::rejection::JsonRejection>,
+) -> (StatusCode, Json<Value>) {
+    let Ok(Json(body)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "No pending registration found" })),
+        );
+    };
+    let (Some(address), Some(name)) = (body.address, body.name) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "No pending registration found" })),
+        );
+    };
+    match state.verify(&address, &name).await {
         Ok(row) => (
             StatusCode::OK,
             Json(json!({
-                "name": row.name,
-                "owner": row.owner,
-                "tx_id": row.tx_id,
-                "root": row.root,
-                "fee": row.fee,
-                "amount": row.amount,
+                "message": "Registration successful!",
+                "registration": {
+                    "address": row.owner,
+                    "name": row.name,
+                    "status": "registered",
+                    "timestamp": row.registered_at,
+                    "date": date_millis(row.registered_at),
+                    "txHash": row.tx_id,
+                }
             })),
         ),
-        Err(RegisterError::BadRequest(msg)) => {
+        Err(err) => error_response(err),
+    }
+}
+
+fn error_response(err: RegisterError) -> (StatusCode, Json<Value>) {
+    match err {
+        RegisterError::BadRequest(msg) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
         }
-        Err(RegisterError::Underpaid { fee, amount }) => (
+        RegisterError::Underpaid { fee, amount } => (
             StatusCode::PAYMENT_REQUIRED,
             Json(json!({ "error": "underpaid", "fee": fee, "amount": amount })),
         ),
-        Err(RegisterError::Conflict(msg)) => (StatusCode::CONFLICT, Json(json!({ "error": msg }))),
-        Err(RegisterError::Unavailable(msg)) => (
+        RegisterError::Conflict(msg) => (StatusCode::CONFLICT, Json(json!({ "error": msg }))),
+        RegisterError::Unavailable(msg) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": msg })),
         ),
-        Err(RegisterError::Store(msg)) => (
+        RegisterError::Store(msg) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": msg })),
         ),
     }
+}
+
+/// Howard Hinnant's civil_from_days, days since Unix epoch.
+fn date_millis(ms: u64) -> String {
+    let secs = ms / 1000;
+    let millis = ms % 1000;
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z",
+        hour = tod / 3600,
+        min = (tod % 3600) / 60,
+        sec = tod % 60,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn formats_unix_millis_as_utc() {
+        assert_eq!(
+            super::date_millis(1_766_260_309_000),
+            "2025-12-20T19:51:49.000Z"
+        );
+    }
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    (year as i32, month as u32, day as u32)
 }

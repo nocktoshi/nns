@@ -81,6 +81,44 @@ impl ChainView {
         }
     }
 
+    /// Spends whose committed name and payer match. `/verify` has no tx id;
+    /// the registrar finds the fee from the address and the name.
+    pub async fn candidates(
+        &self,
+        owner: &str,
+        name: &str,
+        not_before_ms: u64,
+    ) -> Result<Vec<Observed>, ObserveError> {
+        match self {
+            Self::Closed => Err(ObserveError::Unavailable(
+                "chain endpoint is not configured".into(),
+            )),
+            Self::Scripted { spends, tip } => {
+                let spends = spends
+                    .lock()
+                    .map_err(|_| ObserveError::Unavailable("scripted chain lock poisoned".into()))?;
+                let tip = *tip.lock().map_err(|_| {
+                    ObserveError::Unavailable("scripted chain lock poisoned".into())
+                })?;
+                let mut found = Vec::new();
+                for spend in spends.values() {
+                    if crate::fee::name_committed(&spend.names, name)
+                        && crate::fee::paid_by(&spend.payers, owner)
+                    {
+                        found.push(Observed {
+                            spend: spend.clone(),
+                            tip,
+                        });
+                    }
+                }
+                Ok(found)
+            }
+            Self::Rpc { endpoint } => {
+                scan_for_payment(endpoint, owner, name, not_before_ms).await
+            }
+        }
+    }
+
     /// Change a scripted spend. A later [`crate::state::AppState::reconcile`] sees it.
     pub fn revise(&self, tx_id: &str, amount: u64, height: Option<u64>) {
         let Self::Scripted { spends, .. } = self else {
@@ -162,6 +200,122 @@ pub async fn verify_file(
         .await
         .map_err(|err| err.to_string())?;
     crate::fee::verify_log(&lines, &loaded.spends, loaded.tip, depth).map_err(|err| err.to_string())
+}
+
+const SCAN_PAGE: u32 = 25;
+const SCAN_TX_CAP: usize = 400;
+
+/// Walk recent blocks until the reservation time and collect spends that
+/// commit `name` from `owner`. `GetBlocks` is newest-first.
+async fn scan_for_payment(
+    endpoint: &str,
+    owner: &str,
+    name: &str,
+    not_before_ms: u64,
+) -> Result<Vec<Observed>, ObserveError> {
+    let mut client = NockchainBlockServiceClient::connect(endpoint.to_string())
+        .await
+        .map_err(|err| ObserveError::Unavailable(format!("block service connect failed: {err}")))?;
+    let tip = tip_height(&mut client).await?;
+    let mut page_token = String::new();
+    let mut found = Vec::new();
+    let mut checked = 0usize;
+    loop {
+        let req = GetBlocksRequest {
+            page: Some(PageRequest {
+                client_page_items_limit: SCAN_PAGE,
+                page_token: page_token.clone(),
+                ..PageRequest::default()
+            }),
+        };
+        let res = client
+            .get_blocks(req)
+            .await
+            .map_err(status_error)?
+            .into_inner();
+        let blocks = match res.result {
+            Some(get_blocks_response::Result::Blocks(blocks)) => blocks,
+            Some(get_blocks_response::Result::Error(err)) => {
+                return Err(ObserveError::Unavailable(err.message));
+            }
+            None => return Err(ObserveError::Unavailable("empty GetBlocks response".into())),
+        };
+        let next = blocks
+            .page
+            .as_ref()
+            .map(|page| page.next_page_token.clone())
+            .unwrap_or_default();
+        let mut older_than_reservation = false;
+        for block in &blocks.blocks {
+            let stamp = millis_of(block.timestamp);
+            if not_before_ms > 0 && stamp > 0 && stamp < not_before_ms {
+                older_than_reservation = true;
+                continue;
+            }
+            for tx in &block.tx_ids {
+                if checked >= SCAN_TX_CAP {
+                    return Ok(found);
+                }
+                checked += 1;
+                let tx_id = tx.hash.trim();
+                if tx_id.is_empty() || found.iter().any(|hit| hit.spend.tx_id == tx_id) {
+                    continue;
+                }
+                let observed = match read_spend(&mut client, tx_id, tip).await {
+                    Ok(observed) => observed,
+                    Err(ObserveError::NotFound) => continue,
+                    Err(err) => return Err(err),
+                };
+                if crate::fee::name_committed(&observed.spend.names, name)
+                    && crate::fee::paid_by(&observed.spend.payers, owner)
+                {
+                    found.push(observed);
+                }
+            }
+        }
+        if older_than_reservation || next.is_empty() || next == page_token {
+            break;
+        }
+        page_token = next;
+    }
+    Ok(found)
+}
+
+fn millis_of(timestamp: u64) -> u64 {
+    if timestamp > 0 && timestamp < 10_000_000_000 {
+        timestamp.saturating_mul(1000)
+    } else {
+        timestamp
+    }
+}
+
+async fn read_spend(
+    client: &mut NockchainBlockServiceClient<tonic::transport::Channel>,
+    tx_id: &str,
+    tip: u64,
+) -> Result<Observed, ObserveError> {
+    let height = block_height(client, tx_id).await?;
+    let (amount, payers, names) = match height {
+        Some(_) => {
+            let details = transaction_details(client, tx_id).await?;
+            (
+                sum_treasury_outputs(&details),
+                payers_of(&details),
+                committed_names(&details),
+            )
+        }
+        None => (0, Vec::new(), Vec::new()),
+    };
+    Ok(Observed {
+        spend: ChainSpend {
+            tx_id: tx_id.to_string(),
+            amount,
+            block_height: height,
+            payers,
+            names,
+        },
+        tip,
+    })
 }
 
 async fn observe_rpc(endpoint: &str, tx_id: &str) -> Result<Observed, ObserveError> {

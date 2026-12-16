@@ -399,6 +399,7 @@ mod tests {
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: "ignored-until-the-chain-check-passes".into(),
+            registered_at: 0,
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(0, &["ab.nock"]));
@@ -455,6 +456,7 @@ mod tests {
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: Registry::empty().root_str(),
+            registered_at: 0,
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(327_680_000, &["ab.nock"]));
@@ -472,6 +474,7 @@ mod tests {
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: Registry::empty().root_str(),
+            registered_at: 0,
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(327_680_000, &["ab.nock"]));
@@ -489,6 +492,7 @@ mod tests {
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: Registry::empty().root_str(),
+            registered_at: 0,
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(327_680_000, &["other.nock"]));

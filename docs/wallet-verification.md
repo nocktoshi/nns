@@ -1,6 +1,6 @@
 # Checking a registration
 
-`light_verify` and the accumulator snapshot are gone. A wallet checks a name by reading the registrar and then checking the published log against a Nockchain node.
+`light_verify` and the accumulator snapshot are gone. A wallet checks a name with `GET /resolve?name=` and checks the published log against a Nockchain node. Registration is `POST /register` then `POST /verify`, the same two calls as `https://api.nocknames.com`.
 
 ```bash
 curl -s http://127.0.0.1:3000/resolve/ab.nock
