@@ -1,5 +1,8 @@
 # Running an NNS Node
 
+<img width="381" height="314" alt="image" src="https://github.com/user-attachments/assets/6a360b70-bb30-410c-b51f-b6fa61130344" />
+
+
 Bare-minimum operator runbook — how to install, configure, run, and
 monitor an NNS node. Everything below assumes a recent macOS or Linux
 host with `cargo +nightly` available.
@@ -15,11 +18,9 @@ For the full architecture and design rationale, see
 # clone nns repo (Hoon deps fetched by nockup — see nockapp.toml)
 git clone https://github.com/nocktoshi/nns.git
 cd nns
-make install                                  # builds kernel + nns binary
+make install             # builds kernel + nns binary
 # start server
-nns                                           # starts on 127.0.0.1:3000
-# check status 
-curl -s http://127.0.0.1:3000/status | jq .
+nns                      # starts on 127.0.0.1:3000
 ```
 
 ---
