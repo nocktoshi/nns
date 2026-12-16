@@ -1,121 +1,28 @@
-//! HTTP API.
-//!
-//! NNS is a read-only chain scanner/indexer. Users submit tagged
-//! `nns/v1/claim` transactions directly to Nockchain; this service follows
-//! finalized blocks and serves accumulator state.
-//!
-//! Exposed routes:
-//!
-//!   GET /health
-//!   GET /status
-//!   GET /accumulator/:name — registered names only (`404` if absent);
-//!     `?wallet_export=true` adds `accumulator_snapshot_hex`
-//!   GET /debug/kernel-state — structured snapshot (`NNS_DEBUG_HTTP=1`)
-//!
-//! CORS is open (`*`) to match legacy behavior.
+//! HTTP registrar. Reads come from the kernel state. A registration is
+//! refused here until the chain lookup says the fee is paid and final.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use axum::extract::{Path, Query, State};
-use axum::http::{header, Method, StatusCode};
-use axum::routing::get;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tokio::net::TcpListener;
-use tower_http::cors::{Any, CorsLayer};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tower_http::cors::CorsLayer;
 
-use crate::kernel::{
-    build_accumulator_jam_peek, build_accumulator_peek, build_accumulator_proof_peek,
-    build_kernel_debug_peek, build_recursive_proof_peek, build_scan_state_peek,
-    decode_accumulator_entry, decode_accumulator_jam, decode_accumulator_proof_axis,
-    decode_kernel_debug, decode_recursive_proof, decode_scan_state,
-};
-use crate::state::{hex_encode, SharedState};
-use crate::types::{AccumulatorLookupResponse, AccumulatorValueResponse, KernelDebugResponse};
-
-// ---------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------
-
-pub fn is_valid_address(address: &str) -> bool {
-    let a = address.trim();
-    let len = a.len();
-    if len > 43 && len < 57 {
-        return true;
-    }
-    len == 132 && a.chars().all(|c| c.is_ascii_alphanumeric())
-}
-
-pub fn is_valid_name(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".nock") else {
-        return false;
-    };
-    !stem.is_empty()
-        && stem
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-}
-
-#[derive(Debug, Deserialize)]
-struct AccumulatorQuery {
-    #[serde(default)]
-    wallet_export: bool,
-}
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-// ---------------------------------------------------------------------------
-// Error helpers
-// ---------------------------------------------------------------------------
-
-#[derive(Serialize)]
-struct ErrorBody {
-    error: String,
-}
-
-fn bad_request(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(ErrorBody { error: msg.into() }),
-    )
-}
-
-fn not_found(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(ErrorBody { error: msg.into() }),
-    )
-}
-
-fn server_error(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(ErrorBody { error: msg.into() }),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Router
-// ---------------------------------------------------------------------------
+use crate::admission;
+use crate::registry::{self, TREASURY};
+use crate::state::{AppState, RegisterError, SharedState};
 
 pub fn router(state: SharedState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods([Method::GET, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE]);
-
     Router::new()
         .route("/health", get(health))
         .route("/status", get(status))
-        .route("/accumulator/:name", get(accumulator_handler))
-        .route("/debug/kernel-state", get(debug_kernel_state))
-        .layer(cors)
+        .route("/resolve/:name", get(resolve))
+        .route("/fee/:name", get(fee_of))
+        .route("/log", get(log_lines))
+        .route("/admission", get(admission_status))
+        .route("/register", post(register))
+        .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
@@ -125,218 +32,148 @@ pub async fn serve(
     bind: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("{bind}:{port}");
-    let listener = TcpListener::bind(&addr).await?;
-    let version = env!("CARGO_PKG_VERSION");
-    println!("*****************************************");
-    println!("***\x1b[92m             ℕℕ𝕊                   \x1b[0m***");
-    println!("***  — 𝕋he ℕockchain ℕame 𝕊ervice. -  ***");
-    println!("***    v{version}  -  https://nns.id      ***");
-    println!("*****************************************");
-    println!("*");
-    println!("* \x1b[92m✅ ℕℕ𝕊 server running at: http://{addr}\x1b[0m");
-    println!("*");
-    println!("* Available endpoints:");
-    println!("*  GET /health");
-    println!("*  GET /status");
-    println!("*  GET /accumulator/:name (?wallet_export=1)");
-    println!("*  GET /debug/kernel-state");  
-    println!("*");
-    println!("*****************************************");
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    println!("  ℕℕ𝕊 registrar listening on http://{addr}");
     axum::serve(listener, router(state)).await?;
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
-
-async fn health() -> Json<serde_json::Value> {
+async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-async fn debug_kernel_state(
-    State(state): State<SharedState>,
-) -> Result<Json<KernelDebugResponse>, (StatusCode, Json<ErrorBody>)> {
-    let mut k = state.kernel.lock().await;
-    let body = k
-        .peek(build_kernel_debug_peek())
-        .await
-        .map_err(|e| server_error(format!("kernel kernel-debug peek failed: {e:?}")))
-        .and_then(|slab| {
-            decode_kernel_debug(&slab).map_err(|e| server_error(format!("decode kernel-debug: {e}")))
-        })?;
-    drop(k);
-
-    Ok(Json(body))
+async fn status(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
+    if let Some(reason) = halted(&state) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": reason })),
+        );
+    }
+    match status_body(&state) {
+        Ok(body) => (StatusCode::OK, Json(body)),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err })),
+        ),
+    }
 }
 
-async fn accumulator_handler(
+fn status_body(state: &AppState) -> Result<Value, String> {
+    let admission = admission::status();
+    Ok(json!({
+        "service": "registrar",
+        "root": state.root().map_err(|e| format!("{e:?}"))?,
+        "size": state.len().map_err(|e| format!("{e:?}"))?,
+        "log_length": state.log_len().map_err(|e| format!("{e:?}"))?,
+        "finality_depth": state.finality_depth(),
+        "treasury": TREASURY,
+        "admission": admission.available,
+        "fee_check": "the registrar reads the spend, requires the owner to have authorized it, requires the treasury output to commit the name, and rechecks the log against a Nockchain node",
+    }))
+}
+
+async fn resolve(
     State(state): State<SharedState>,
     Path(name): Path<String>,
-    Query(q): Query<AccumulatorQuery>,
-) -> Result<Json<AccumulatorLookupResponse>, (StatusCode, Json<ErrorBody>)> {
-    if !is_valid_name(&name) {
-        return Err(bad_request("invalid name"));
+) -> (StatusCode, Json<Value>) {
+    match state.lookup(&name) {
+        Ok(Some(entry)) => (
+            StatusCode::OK,
+            Json(json!({
+                "name": entry.name,
+                "owner": entry.owner,
+                "tx_id": entry.tx_id,
+            })),
+        ),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "name not registered" })),
+        ),
+        Err(RegisterError::Unavailable(msg)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": msg })),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "registry lock poisoned" })),
+        ),
     }
-
-    let mut k = state.kernel.lock().await;
-    let entry = k
-        .peek(build_accumulator_peek(&name))
-        .await
-        .map_err(|e| server_error(format!("kernel accumulator peek failed: {e:?}")))
-        .and_then(|slab| {
-            decode_accumulator_entry(&slab)
-                .map_err(|e| server_error(format!("decode accumulator failed: {e}")))
-        })?;
-
-    let Some(entry) = entry else {
-        return Err(not_found("not registered"));
-    };
-
-    let (proof_axis, scan_state, accumulator_snapshot_hex) = {
-        let proof_axis = k
-            .peek(build_accumulator_proof_peek(&name))
-            .await
-            .map_err(|e| server_error(format!("kernel accumulator-proof peek failed: {e:?}")))
-            .and_then(|slab| {
-                decode_accumulator_proof_axis(&slab)
-                    .map_err(|e| server_error(format!("decode accumulator-proof failed: {e}")))
-            })?;
-        let scan_state = k
-            .peek(build_scan_state_peek())
-            .await
-            .map_err(|e| server_error(format!("kernel scan-state peek failed: {e:?}")))
-            .and_then(|slab| {
-                decode_scan_state(&slab)
-                    .map_err(|e| server_error(format!("decode scan-state failed: {e}")))
-            })?;
-        let snap = if q.wallet_export {
-            let jam = k
-                .peek(build_accumulator_jam_peek())
-                .await
-                .map_err(|e| server_error(format!("kernel accumulator-jam peek failed: {e:?}")))
-                .and_then(|slab| {
-                    decode_accumulator_jam(&slab)
-                        .map_err(|e| server_error(format!("decode accumulator-jam failed: {e}")))
-                })?;
-            Some(hex_encode(&jam))
-        } else {
-            None
-        };
-        (proof_axis, scan_state, snap)
-    };
-
-    // Y3 recursive proof (global for current tip; present after first successful
-    // recursive-step prove). Always included when available (small).
-    let recursive_proof = {
-        let rp = k
-            .peek(build_recursive_proof_peek())
-            .await
-            .map_err(|e| server_error(format!("kernel recursive-proof peek failed: {e:?}")))
-            .and_then(|slab| {
-                decode_recursive_proof(&slab)
-                    .map_err(|e| server_error(format!("decode recursive-proof failed: {e}")))
-            })?;
-        rp
-    };
-    drop(k);
-
-    let value = Some(AccumulatorValueResponse {
-        owner: entry.owner,
-        tx_hash: hex_encode(&entry.tx_hash),
-        claim_height: entry.claim_height,
-        block_digest: hex_encode(&entry.block_digest),
-    });
-
-    let (recursive_proof_hex, recursive_subject_jam_hex, recursive_formula_jam_hex) =
-        match recursive_proof {
-            Some((p, s, f)) => (
-                Some(hex_encode(&p)),
-                Some(hex_encode(&s)),
-                Some(hex_encode(&f)),
-            ),
-            None => (None, None, None),
-        };
-
-    Ok(Json(AccumulatorLookupResponse {
-        name,
-        value,
-        proof_axis: proof_axis.map(|axis| hex_encode(&axis)),
-        accumulator_snapshot_hex,
-        recursive_proof_hex,
-        recursive_subject_jam_hex,
-        recursive_formula_jam_hex,
-        last_proved_height: scan_state.last_proved_height,
-        last_proved_digest: hex_encode(&scan_state.last_proved_digest),
-        accumulator_root: hex_encode(&scan_state.accumulator_root),
-        accumulator_size: scan_state.accumulator_size,
-    }))
 }
 
-async fn status(State(state): State<SharedState>) -> Json<serde_json::Value> {
-    let (settlement_mode, chain_endpoint, follower, nns_genesis_height) = {
-        let h = state.hull.lock().await;
-        (
-            h.settlement.mode.to_string(),
-            h.settlement.chain_endpoint.clone(),
-            h.follower.clone(),
-            h.nns_genesis_height,
-        )
-    };
+fn halted(state: &AppState) -> Option<String> {
+    state.halted().ok().flatten()
+}
 
-    let scan_state = {
-        let mut k = state.kernel.lock().await;
-        k.peek(build_scan_state_peek())
-            .await
-            .ok()
-            .and_then(|slab| decode_scan_state(&slab).ok())
-    };
+async fn fee_of(Path(name): Path<String>) -> (StatusCode, Json<Value>) {
+    let name = name.trim();
+    match registry::fee(name) {
+        Some(nicks) => (
+            StatusCode::OK,
+            Json(json!({ "name": name, "nicks": nicks })),
+        ),
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "bad name" })),
+        ),
+    }
+}
 
-    let (anchor_lag_blocks, follower_is_caught_up) = match (
-        follower.last_chain_tip_height,
-        scan_state.as_ref().map(|s| s.last_proved_height),
-    ) {
-        (Some(chain_tip), Some(scan_tip)) => {
-            let lag = chain_tip.saturating_sub(scan_tip);
-            let caught_up = lag <= crate::chain_follower::DEFAULT_FINALITY_DEPTH + 1;
-            (Some(lag), Some(caught_up))
+async fn log_lines(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
+    match state.lines() {
+        Ok(lines) => (StatusCode::OK, Json(json!(lines))),
+        Err(RegisterError::Unavailable(msg)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": msg })),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "registry lock poisoned" })),
+        ),
+    }
+}
+
+async fn admission_status() -> Json<admission::Admission> {
+    Json(admission::status())
+}
+
+#[derive(Deserialize)]
+struct RegisterBody {
+    name: String,
+    owner: String,
+    tx_id: String,
+}
+
+async fn register(
+    State(state): State<SharedState>,
+    Json(body): Json<RegisterBody>,
+) -> (StatusCode, Json<Value>) {
+    match state.register(&body.name, &body.owner, &body.tx_id).await {
+        Ok(row) => (
+            StatusCode::OK,
+            Json(json!({
+                "name": row.name,
+                "owner": row.owner,
+                "tx_id": row.tx_id,
+                "root": row.root,
+                "fee": row.fee,
+                "amount": row.amount,
+            })),
+        ),
+        Err(RegisterError::BadRequest(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
         }
-        _ => (None, None),
-    };
-
-    let follower_age_seconds = follower
-        .last_advance_at_epoch_ms
-        .map(|t| now_millis().saturating_sub(t) / 1000);
-
-    Json(json!({
-        "settlement_mode": settlement_mode,
-        "chain_endpoint": chain_endpoint,
-        "anchor": scan_state.as_ref().map(|s| json!({
-            "tip_height": s.last_proved_height,
-            "tip_digest": hex_encode(&s.last_proved_digest),
-        })),
-        "scan_state": scan_state.as_ref().map(|s| json!({
-            "last_proved_height": s.last_proved_height,
-            "last_proved_digest": hex_encode(&s.last_proved_digest),
-            "accumulator_root": hex_encode(&s.accumulator_root),
-            "accumulator_size": s.accumulator_size,
-        })),
-        "follower": json!({
-            "chain_tip_height":                follower.last_chain_tip_height,
-            "anchor_lag_blocks":               anchor_lag_blocks,
-            "is_caught_up":                    follower_is_caught_up,
-            "last_advance_at_epoch_ms":        follower.last_advance_at_epoch_ms,
-            "last_advance_age_seconds":        follower_age_seconds,
-            "last_advance_tip_height":         follower.last_advance_tip_height,
-            "last_advance_count":              follower.last_advance_count,
-            "last_chain_tip_observed_at_epoch_ms": follower.last_chain_tip_observed_at_epoch_ms,
-            "last_error":                      follower.last_error,
-            "last_error_phase":                follower.last_error_phase,
-            "last_error_at_epoch_ms":          follower.last_error_at_epoch_ms,
-            "finality_depth":                  crate::chain_follower::DEFAULT_FINALITY_DEPTH,
-            "max_advance_batch":               crate::chain_follower::DEFAULT_MAX_ADVANCE_BATCH,
-            "scan_batch_blocks_default":       crate::chain_follower::DEFAULT_SCAN_BATCH_BLOCKS,
-            "nns_genesis_height":                nns_genesis_height,
-        }),
-    }))
+        Err(RegisterError::Underpaid { fee, amount }) => (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({ "error": "underpaid", "fee": fee, "amount": amount })),
+        ),
+        Err(RegisterError::Conflict(msg)) => (StatusCode::CONFLICT, Json(json!({ "error": msg }))),
+        Err(RegisterError::Unavailable(msg)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": msg })),
+        ),
+        Err(RegisterError::Store(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": msg })),
+        ),
+    }
 }

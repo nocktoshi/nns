@@ -1,130 +1,272 @@
-//! Hull application state for the Path Y scanner.
-//!
-//! The Hoon kernel owns the accumulator and scan cursor. The Rust hull keeps
-//! only runtime configuration and follower telemetry around the shared
-//! `NockApp`.
+//! Registrar state. One lock covers the registry and the log so two
+//! registrations cannot pass each other. The chain lookup happens before
+//! that lock is taken.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use nockapp::NockApp;
-use serde::Serialize;
-use tokio::sync::Mutex;
+use crate::chain::{ChainView, ObserveError};
+use crate::fee::{self, buried};
+use crate::log::{self, LogLine, ReplayError};
+use crate::registry::{self, Entry, Payment, Reject, TREASURY};
 
-/// Hull-side state: settlement config and follower telemetry. **Lock
-/// ordering:** never acquire [`AppState::hull`] while holding
-/// [`AppState::kernel`].
-pub struct HullState {
-    pub output_dir: PathBuf,
-    pub settlement: vesl_core::SettlementConfig,
-    /// First block height to `%scan-block` after a genesis cursor; mirrors
-    /// [`crate::chain::NNS_GENESIS_HEIGHT`] (same value as `++nns-genesis-height` in Hoon).
-    pub nns_genesis_height: u64,
-    pub follower: FollowerObservability,
+#[derive(Debug)]
+pub enum BootError {
+    Replay(ReplayError),
+    Chain(String),
 }
 
-/// **Phase 7.1 — Operator observability.** Runtime follower
-/// telemetry exposed through `/status` so operators can answer "is the
-/// follower stuck?" with a single HTTP call.
-///
-/// Not persisted. Resets on process restart — which is the right
-/// behaviour, because staleness of a "last scan batch at T" timestamp
-/// across restarts would be misleading. The authoritative scan cursor
-/// lives in kernel state; this only tracks what the follower process
-/// observed during its lifetime.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct FollowerObservability {
-    /// Most recent chain-tip height the follower learned from the
-    /// chain endpoint. `None` in local mode (no endpoint) or before
-    /// the first successful `fetch_current_tip_height`.
-    pub last_chain_tip_height: Option<u64>,
-    /// Epoch-millis timestamp of [`last_chain_tip_height`].
-    pub last_chain_tip_observed_at_epoch_ms: Option<u64>,
-    /// Epoch-millis timestamp of the most recent successful `%scan-block`
-    /// batch recorded by the follower. `None` until the first such batch
-    /// completes.
-    pub last_advance_at_epoch_ms: Option<u64>,
-    /// Scan cursor height after that batch (`last-proved-height` in the kernel).
-    pub last_advance_tip_height: Option<u64>,
-    /// Number of blocks applied in that batch.
-    pub last_advance_count: Option<u64>,
-    /// Most recent follower-tick failure message. Cleared on the
-    /// next successful tick so stale errors don't confuse operators.
-    pub last_error: Option<String>,
-    /// Epoch-millis timestamp of [`last_error`].
-    pub last_error_at_epoch_ms: Option<u64>,
-    /// Which follower phase the last error came from. One of
-    /// `"scan_block"`, `"scan_peek"`, `"plan"`, or `"scan_poke"`.
-    /// Strongly typed as a static string so log aggregators can
-    /// histogram on it.
-    pub last_error_phase: Option<&'static str>,
-}
-
-impl FollowerObservability {
-    pub fn record_advance(&mut self, tip_height: u64, count: u64, now_ms: u64) {
-        self.last_advance_at_epoch_ms = Some(now_ms);
-        self.last_advance_tip_height = Some(tip_height);
-        self.last_advance_count = Some(count);
-        self.last_error = None;
-        self.last_error_at_epoch_ms = None;
-        self.last_error_phase = None;
-    }
-
-    pub fn record_chain_tip(&mut self, tip: u64, now_ms: u64) {
-        self.last_chain_tip_height = Some(tip);
-        self.last_chain_tip_observed_at_epoch_ms = Some(now_ms);
-    }
-
-    pub fn record_error(&mut self, phase: &'static str, err: String, now_ms: u64) {
-        self.last_error = Some(err);
-        self.last_error_at_epoch_ms = Some(now_ms);
-        self.last_error_phase = Some(phase);
+impl std::fmt::Display for BootError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Replay(err) => write!(f, "{err}"),
+            Self::Chain(err) => write!(f, "{err}"),
+        }
     }
 }
 
-/// Shared hull + kernel state. The kernel mutex serializes all Nock I/O;
-/// the hull mutex covers settlement config and follower telemetry.
 pub struct AppState {
-    pub kernel: Mutex<NockApp>,
-    pub hull: Mutex<HullState>,
+    inner: Mutex<Inner>,
+    chain: ChainView,
+    finality_depth: u64,
+}
+
+struct Inner {
+    registry: crate::registry::Registry,
+    lines: Vec<LogLine>,
+    log_path: PathBuf,
+    /// Set when the log no longer matches the chain. Reads and writes stop.
+    halt: Option<String>,
 }
 
 pub type SharedState = Arc<AppState>;
 
-impl AppState {
-    pub fn new(app: NockApp, output_dir: PathBuf, settlement: vesl_core::SettlementConfig) -> Self {
-        Self {
-            kernel: Mutex::new(app),
-            hull: Mutex::new(HullState {
-                output_dir,
-                settlement,
-                nns_genesis_height: crate::chain::NNS_GENESIS_HEIGHT.max(1),
-                follower: FollowerObservability::default(),
-            }),
-        }
-    }
-
-    /// Current monotonic-ish timestamp for telemetry. Wall-clock
-    /// `SystemTime` is fine here because we use it for human-readable
-    /// "last advanced N seconds ago" math, not anything requiring
-    /// strict ordering. Falls back to `0` if the system clock is
-    /// before 1970 (shouldn't happen, but don't panic the follower).
-    pub fn now_epoch_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registered {
+    pub name: String,
+    pub owner: String,
+    pub tx_id: String,
+    pub root: String,
+    pub fee: u64,
+    pub amount: u64,
 }
 
-/// Encode raw atom bytes as lowercase hex. Kept local (no extra
-/// dep) because we only need this for the snapshot + settlement
-/// JSON surfaces.
-pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
+#[derive(Debug)]
+pub enum RegisterError {
+    BadRequest(&'static str),
+    Underpaid { fee: u64, amount: u64 },
+    Conflict(&'static str),
+    Unavailable(String),
+    Store(String),
+}
+
+impl AppState {
+    pub async fn boot(
+        log_path: PathBuf,
+        chain: ChainView,
+        finality_depth: u64,
+    ) -> Result<SharedState, BootError> {
+        let lines = log::load(&log_path).map_err(BootError::Replay)?;
+        let registry = log::replay(&lines).map_err(BootError::Replay)?;
+        if !chain.is_closed() {
+            let loaded = chain
+                .load_spends(&lines)
+                .await
+                .map_err(|err| BootError::Chain(err.to_string()))?;
+            fee::verify_log(&lines, &loaded.spends, loaded.tip, finality_depth)
+                .map_err(|err| BootError::Chain(err.to_string()))?;
+        }
+        Ok(Arc::new(Self {
+            inner: Mutex::new(Inner {
+                registry,
+                lines,
+                log_path,
+                halt: None,
+            }),
+            chain,
+            finality_depth,
+        }))
     }
-    out
+
+    /// Reload the log's transactions. A chain that disagrees with a line
+    /// stops the registrar. A transport failure leaves the previous halt bit
+    /// alone. A matching chain clears a halt left by an earlier reorg.
+    pub async fn reconcile(&self) -> Result<(), String> {
+        if self.chain.is_closed() {
+            return Ok(());
+        }
+        let (lines, marker) = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| "registry lock poisoned".to_string())?;
+            let marker = inner.lines.last().map(|line| line.child_root.clone());
+            (inner.lines.clone(), marker)
+        };
+        let loaded = self
+            .chain
+            .load_spends(&lines)
+            .await
+            .map_err(|err| err.to_string())?;
+        let verified = fee::verify_log(&lines, &loaded.spends, loaded.tip, self.finality_depth);
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "registry lock poisoned".to_string())?;
+        let current = inner.lines.last().map(|line| line.child_root.clone());
+        if current != marker {
+            return Ok(());
+        }
+        inner.halt = verified.err().map(|err| err.to_string());
+        Ok(())
+    }
+
+    pub fn finality_depth(&self) -> u64 {
+        self.finality_depth
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, RegisterError> {
+        self.inner
+            .lock()
+            .map_err(|_| RegisterError::Store("registry lock poisoned".into()))
+    }
+
+    pub fn root(&self) -> Result<String, RegisterError> {
+        Ok(self.lock()?.registry.root_str())
+    }
+
+    pub fn len(&self) -> Result<usize, RegisterError> {
+        Ok(self.lock()?.registry.entries.len())
+    }
+
+    pub fn log_len(&self) -> Result<usize, RegisterError> {
+        Ok(self.lock()?.lines.len())
+    }
+
+    pub fn lines(&self) -> Result<Vec<LogLine>, RegisterError> {
+        let inner = self.lock()?;
+        if let Some(reason) = &inner.halt {
+            return Err(RegisterError::Unavailable(reason.clone()));
+        }
+        Ok(inner.lines.clone())
+    }
+
+    pub fn halted(&self) -> Result<Option<String>, RegisterError> {
+        Ok(self.lock()?.halt.clone())
+    }
+
+    fn unavailable(&self) -> Result<(), RegisterError> {
+        if let Some(reason) = self.halted()? {
+            return Err(RegisterError::Unavailable(reason));
+        }
+        Ok(())
+    }
+
+    pub fn lookup(&self, name: &str) -> Result<Option<Entry>, RegisterError> {
+        self.unavailable()?;
+        Ok(self.lock()?.registry.lookup(name.trim()).cloned())
+    }
+
+    /// Accept a registration only after a confirmed treasury spend covers the fee
+    /// and the owner is one of the identities that authorized that spend.
+    /// The kernel sees the chain sum and the pinned treasury address.
+    pub async fn register(
+        &self,
+        name: &str,
+        owner: &str,
+        tx_id: &str,
+    ) -> Result<Registered, RegisterError> {
+        self.unavailable()?;
+        let name = name.trim();
+        let owner = owner.trim();
+        let tx_id = tx_id.trim();
+        if owner.is_empty() {
+            return Err(RegisterError::BadRequest("owner is empty"));
+        }
+        if tx_id.is_empty() {
+            return Err(RegisterError::BadRequest("tx_id is empty"));
+        }
+        let due = registry::fee(name).ok_or(RegisterError::BadRequest("bad name"))?;
+        if self.chain.is_closed() {
+            return Err(RegisterError::Unavailable(
+                "chain endpoint is not configured".into(),
+            ));
+        }
+        let observed = match self.chain.observe(tx_id).await {
+            Ok(observed) => observed,
+            Err(ObserveError::NotFound) => {
+                return Err(RegisterError::Conflict("payment not found"));
+            }
+            Err(ObserveError::Unavailable(msg)) => {
+                return Err(RegisterError::Unavailable(msg));
+            }
+        };
+        let Some(height) = observed.spend.block_height else {
+            return Err(RegisterError::Conflict("payment is not in a block"));
+        };
+        if !buried(observed.tip, height, self.finality_depth) {
+            return Err(RegisterError::Conflict("payment is not final"));
+        }
+        if !fee::name_committed(&observed.spend.names, name) {
+            return Err(RegisterError::Conflict(
+                "payment does not commit this name",
+            ));
+        }
+        if !fee::paid_by(&observed.spend.payers, owner) {
+            return Err(RegisterError::Conflict("payment is not from the owner"));
+        }
+        if observed.spend.amount < due {
+            return Err(RegisterError::Underpaid {
+                fee: due,
+                amount: observed.spend.amount,
+            });
+        }
+
+        let mut inner = self.lock()?;
+        if let Some(reason) = inner.halt.clone() {
+            return Err(RegisterError::Unavailable(reason));
+        }
+        let parent = inner.registry.root_str();
+        let pay = Payment {
+            tx_id: tx_id.to_string(),
+            amount: observed.spend.amount,
+            treasury: TREASURY.to_string(),
+        };
+        let next = match inner.registry.apply(name, owner, &pay) {
+            Ok(next) => next,
+            Err(Reject::NameTaken) => return Err(RegisterError::Conflict("name taken")),
+            Err(Reject::PaymentReused) => {
+                return Err(RegisterError::Conflict("payment reused"));
+            }
+            Err(Reject::Underpaid) => {
+                return Err(RegisterError::Underpaid {
+                    fee: due,
+                    amount: observed.spend.amount,
+                });
+            }
+            Err(other) => return Err(RegisterError::Store(other.as_str().into())),
+        };
+        let line = LogLine {
+            parent_root: parent,
+            name: name.to_string(),
+            owner: owner.to_string(),
+            tx_id: tx_id.to_string(),
+            amount: observed.spend.amount,
+            treasury: TREASURY.to_string(),
+            child_root: next.root_str(),
+        };
+        log::append(&inner.log_path, &line)
+            .map_err(|err| RegisterError::Store(err.to_string()))?;
+        let registered = Registered {
+            name: name.to_string(),
+            owner: owner.to_string(),
+            tx_id: tx_id.to_string(),
+            root: next.root_str(),
+            fee: due,
+            amount: observed.spend.amount,
+        };
+        inner.registry = next;
+        inner.lines.push(line);
+        Ok(registered)
+    }
 }

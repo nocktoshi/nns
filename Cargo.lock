@@ -2907,12 +2907,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hex-literal"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
-
-[[package]]
 name = "hmac"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3793,24 +3787,15 @@ source = "git+https://github.com/nocktoshi/nockchain.git?branch=dev#1cb298953f07
 name = "nns"
 version = "0.1.2"
 dependencies = [
- "anyhow",
  "axum 0.7.9",
- "base64",
- "nock-noun-rs",
- "nockapp",
  "nockapp-grpc",
- "nockchain-client-rs",
- "nockchain-math",
- "nockchain-tip5-rs",
  "nockchain-types",
  "nockvm",
- "nockvm_macros",
  "noun-serde",
  "rustls",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 1.0.69",
  "tokio",
  "toml 0.8.23",
  "tonic 0.14.6",
@@ -3818,9 +3803,6 @@ dependencies = [
  "tower-http 0.5.2",
  "tracing",
  "tracing-subscriber",
- "uuid",
- "vesl-core",
- "zkvm-jetpack",
 ]
 
 [[package]]
@@ -3828,15 +3810,6 @@ name = "no-std-compat"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b93853da6d84c2e3c7d730d6473e8817692dd89be387eb01b94d7f108ecb5b8c"
-
-[[package]]
-name = "nock-noun-rs"
-version = "0.1.0"
-source = "git+https://github.com/nocktoshi/vesl-core.git?branch=dev#05f8ff2226361e25768cdea5aceba6bfc45294f4"
-dependencies = [
- "nockapp",
- "nockvm",
-]
 
 [[package]]
 name = "nockapp"
@@ -3959,21 +3932,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nockchain-client-rs"
-version = "0.1.0"
-source = "git+https://github.com/nocktoshi/vesl-core.git?branch=dev#05f8ff2226361e25768cdea5aceba6bfc45294f4"
-dependencies = [
- "anyhow",
- "nockapp",
- "nockapp-grpc",
- "nockchain-tip5-rs",
- "nockchain-types",
- "nockvm",
- "noun-serde",
- "tokio",
-]
-
-[[package]]
 name = "nockchain-math"
 version = "0.1.0"
 source = "git+https://github.com/nocktoshi/nockchain.git?branch=dev#1cb298953f073debea75f21425e3445d42e30857"
@@ -3994,16 +3952,6 @@ dependencies = [
  "serde",
  "thiserror 2.0.18",
  "tracing",
-]
-
-[[package]]
-name = "nockchain-tip5-rs"
-version = "0.1.0"
-source = "git+https://github.com/nocktoshi/vesl-core.git?branch=dev#05f8ff2226361e25768cdea5aceba6bfc45294f4"
-dependencies = [
- "nockchain-math",
- "serde",
- "subtle",
 ]
 
 [[package]]
@@ -5027,26 +4975,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "498cd0dc59d73224351ee52a95fee0f1a617a2eae0e7d9d720cc622c73a54186"
 dependencies = [
  "bitflags 2.11.1",
-]
-
-[[package]]
-name = "rayon"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
-dependencies = [
- "either",
- "rayon-core",
-]
-
-[[package]]
-name = "rayon-core"
-version = "1.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
-dependencies = [
- "crossbeam-deque",
- "crossbeam-utils",
 ]
 
 [[package]]
@@ -6923,29 +6851,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vesl-core"
-version = "0.1.0"
-source = "git+https://github.com/nocktoshi/vesl-core.git?branch=dev#05f8ff2226361e25768cdea5aceba6bfc45294f4"
-dependencies = [
- "anyhow",
- "bytes",
- "ibig",
- "nock-noun-rs",
- "nockapp",
- "nockchain-client-rs",
- "nockchain-math",
- "nockchain-tip5-rs",
- "nockchain-types",
- "nockvm",
- "nockvm_macros",
- "noun-serde",
- "serde",
- "serde_json",
- "tokio",
- "zeroize",
-]
-
-[[package]]
 name = "virtue"
 version = "0.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7845,31 +7750,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "zkvm-jetpack"
-version = "0.1.0"
-source = "git+https://github.com/nocktoshi/nockchain.git?branch=dev#1cb298953f073debea75f21425e3445d42e30857"
-dependencies = [
- "argon2",
- "bitvec",
- "bs58",
- "bytes",
- "either",
- "hex-literal",
- "ibig",
- "nockchain-math",
- "nockchain-types",
- "nockvm",
- "nockvm_macros",
- "noun-serde",
- "num-traits",
- "once_cell",
- "quickcheck",
- "rayon",
- "strum",
- "tracing",
 ]
 
 [[package]]

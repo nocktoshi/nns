@@ -1,5 +1,4 @@
-# Fast test suite on every push and pull request.
-# Prover-heavy tests live in prover-weekly.yml (ignored by default).
+# Registrar tests on every push and pull request.
 name: CI
 
 on:
@@ -12,15 +11,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  TRACY_NO_INVARIANT_CHECK: "1"
-  NNS_KERNEL_JAM: ${{ github.workspace }}/nns/nns.jam
-  # ubuntu-latest (~7 GiB RAM) cannot mmap Large (~32 GiB). boot_stack_size() also checks CI=true.
-  NNS_NOCK_STACK_SIZE: small
 
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: nns
@@ -31,10 +26,16 @@ jobs:
         with:
           path: nns
 
-      - name: Install Rust (nightly)
+      - name: Read pinned Rust
+        id: rust
+        run: |
+          channel=$(sed -n 's/.*channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
+          toolchain: ${{ steps.rust.outputs.channel }}
 
       - name: Install protoc
         uses: arduino/setup-protoc@v3
@@ -45,29 +46,5 @@ jobs:
           workspaces: nns
           cache-on-failure: true
 
-      - name: Cache Hoon kernel
-        uses: actions/cache@v4
-        with:
-          path: |
-            nns/nns.jam
-            nns/.cache
-            nns/hoon/packages
-          key: kernel-${{ hashFiles('nns/nockapp.toml', 'nns/hoon/app/**') }}
-          restore-keys: |
-            kernel-
-
-      - name: Install hoonc and nockup
-        run: |
-          cargo +nightly install --git https://github.com/nocktoshi/nockchain.git --branch dev --locked hoonc
-          cargo +nightly install --git https://github.com/nocktoshi/nockchain.git --branch dev --locked nockup
-
-      - name: Build kernel jam
-        run: make install-kernel DESTDIR=$HOME/.local
-
-      - name: Hoon compile-time tests
-        run: hoonc --new --arbitrary hoon/tests/names.hoon hoon/
-
-      - name: Rust tests (fast)
-        env:
-          NNS_NOCK_STACK_SIZE: small
-        run: cargo +nightly test
+      - name: Rust tests
+        run: cargo test

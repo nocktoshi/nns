@@ -1,0 +1,139 @@
+{
+  "treasury": "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5",
+  "empty_root": "14695981039346656037",
+  "fees": [
+    { "name": "a.nock", "nicks": 327680000 },
+    { "name": "abcd.nock", "nicks": 327680000 },
+    { "name": "abcde.nock", "nicks": 32768000 },
+    { "name": "abcdefghi.nock", "nicks": 32768000 },
+    { "name": "abcdefghij.nock", "nicks": 6553600 },
+    { "name": "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01.nock", "nicks": 6553600 },
+    { "name": ".nock", "nicks": null },
+    { "name": "ab", "nicks": null },
+    { "name": "A.nock", "nicks": null },
+    { "name": "a.b.nock", "nicks": null },
+    { "name": "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012.nock", "nicks": null }
+  ],
+  "scripts": [
+    {
+      "id": "insert-short",
+      "steps": [
+        {
+          "name": "ab.nock",
+          "owner": "alice",
+          "tx_id": "tx1",
+          "amount": 327680000,
+          "treasury": "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5",
+          "result": "inserted",
+          "root": "4988141286923142043"
+        }
+      ]
+    },
+    {
+      "id": "insert-two",
+      "steps": [
+        {
+          "name": "ab.nock",
+          "owner": "alice",
+          "tx_id": "tx1",
+          "amount": 327680000,
+          "treasury": "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5",
+          "result": "inserted",
+          "root": "4988141286923142043"
+        },
+        {
+          "name": "abcde.nock",
+          "owner": "bob",
+          "tx_id": "tx2",
+          "amount": 32768000,
+          "treasury": "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5",
+          "result": "inserted",
+          "root": "14075092516201836365"
+        }
+      ]
+    },
+    {
+      "id": "bad-name",
+      "steps": [
+        {
+          "name": ".nock",
+          "owner": "alice",
+          "tx_id": "tx1",
+          "amount": 327680000,
+          "treasury": "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5",
+          "result": "bad-name"
+        }
+      ]
+    },
+    {
+      "id": "wrong-treasury",
+      "steps": [
+        {
+          "name": "ab.nock",
+          "owner": "alice",
+          "tx_id": "tx1",
+          "amount": 327680000,
+          "treasury": "not-the-treasury",
+          "result": "wrong-treasury"
+        }
+      ]
+    },
+    {
+      "id": "underpaid",
+      "steps": [
+        {
+          "name": "ab.nock",
+          "owner": "alice",
+          "tx_id": "tx1",
+          "amount": 327679999,
+          "treasury": "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5",
+          "result": "underpaid"
+        }
+      ]
+    },
+    {
+      "id": "name-taken",
+      "steps": [
+        {
+          "name": "ab.nock",
+          "owner": "alice",
+          "tx_id": "tx1",
+          "amount": 327680000,
+          "treasury": "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5",
+          "result": "inserted",
+          "root": "4988141286923142043"
+        },
+        {
+          "name": "ab.nock",
+          "owner": "bob",
+          "tx_id": "tx2",
+          "amount": 327680000,
+          "treasury": "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5",
+          "result": "name-taken"
+        }
+      ]
+    },
+    {
+      "id": "payment-reused",
+      "steps": [
+        {
+          "name": "ab.nock",
+          "owner": "alice",
+          "tx_id": "tx1",
+          "amount": 327680000,
+          "treasury": "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5",
+          "result": "inserted",
+          "root": "4988141286923142043"
+        },
+        {
+          "name": "abcde.nock",
+          "owner": "bob",
+          "tx_id": "tx1",
+          "amount": 32768000,
+          "treasury": "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5",
+          "result": "payment-reused"
+        }
+      ]
+    }
+  ]
+}
