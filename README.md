@@ -2,7 +2,7 @@
 
 Registrar for `.nock` names. One operator runs it. A name is registered when that operator has seen a confirmed NOCK payment to the treasury and applied it through the registry transition. The accepted steps are an append-only log. Anyone can replay the log, and anyone can re-check each payment against a Nockchain node.
 
-The rules are [`spec/nns.md`](spec/nns.md). The settlement interface is [`docs/settlement.md`](docs/settlement.md). The transition is [`jock/registry.jock`](jock/registry.jock). Until `jockc` emits a jam, the process runs the reading in [`src/registry.rs`](src/registry.rs), locked by [`spec/vectors.json`](spec/vectors.json).
+The rules are [`spec/nns.md`](spec/nns.md). The settlement interface is [`docs/settlement.md`](docs/settlement.md). The transition is [`jock/registry.jock`](jock/registry.jock), sealed into [`jock/kernel.jam`](jock/kernel.jam) and executed by the registrar. [`spec/vectors.json`](spec/vectors.json) locks that jam.
 
 ## Run
 
@@ -10,6 +10,8 @@ The rules are [`spec/nns.md`](spec/nns.md). The settlement interface is [`docs/s
 cargo build --release
 ./target/release/nns
 ```
+
+The build takes `nockvm`, `nockapp-grpc`, `nockchain-types`, and `noun-serde` from `nockchain/nockchain` `master`, and `jock-nock` from `sigilante/jock` `master`.
 
 `nns.toml` sets `chain_endpoint` and `finality_depth` (default 10). `NNS_CHAIN_ENDPOINT` overrides the endpoint. With no endpoint the process still serves reads and refuses every registration.
 
@@ -33,7 +35,7 @@ curl -s -X POST http://127.0.0.1:3000/verify \
 curl -s 'http://127.0.0.1:3000/resolve?name=ab.nock'
 ```
 
-`address` is the base58 Schnorr pubkey that signed the fee transaction (`signer_pubkey_b58` on an input). On a transaction that publishes no signer, `address` is the base58 name of a note that transaction spent. `POST /register` only reserves the name. `POST /verify` waits until the transaction is in a block and buried by `finality_depth` blocks. The treasury output's lock jam must hash to `A3LoWjxurwiyzhkv8sgDv2MVu9PwgWHmqoncXw9GEQ5M3qx46svvadE` (or, when the output has no lock jam, its note name must be that lock root). That output carries one note-data entry, key `name`, whose bytes are the UTF-8 name being registered. The sum of those outputs must cover the fee. A configured chain is checked again on boot and every 30 seconds. If a buried payment no longer matches its log line, the process stops serving names until a later check agrees.
+`address` is the base58 name of a note the fee transaction spent. Public transaction details publish that name, not the Schnorr pubkey. `POST /register` only reserves the name. `POST /verify` waits until the transaction is in a block and buried by `finality_depth` blocks. A treasury output's note name must be the lock root `A3LoWjxurwiyzhkv8sgDv2MVu9PwgWHmqoncXw9GEQ5M3qx46svvadE`. The sum of those outputs must cover the fee. Public details do not include note-data, so they do not show which name the payment committed. A configured chain is checked again on boot and every 30 seconds. If a buried payment no longer matches its log line, the process stops serving names until a later check agrees.
 
 ## HTTP
 
@@ -66,6 +68,14 @@ The command loads each tx id from that node. It rejects a line whose owner did n
 ## Build
 
 `rust-toolchain.toml` selects the nightly Rust that Nockchain's crates need. The build also needs `protoc` (`brew install protobuf`).
+
+## CI
+
+GitHub Actions fetches `jock-nock` from the private `sigilante/jock` repository. The default Actions token cannot read that repository. `nockchain/nockchain` and `nockasm` are public and need no token.
+
+Create a classic personal access token from the GitHub account that can read `sigilante/jock`, with the **repo** scope. A fine-grained token cannot see another person's private repository, even with collaborator access.
+
+On [nocktoshi/nns](https://github.com/nocktoshi/nns), open **Settings → Secrets and variables → Actions → New repository secret**. Name it `JOCK_READ_TOKEN` and paste the token. The workflow rewrites only `github.com/sigilante/` URLs with that secret.
 
 ```bash
 cargo test

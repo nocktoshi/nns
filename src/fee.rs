@@ -10,19 +10,12 @@ use std::collections::HashMap;
 use nockapp_grpc::pb::common::v1::Nicks;
 use nockapp_grpc::pb::public::v2::transaction_output::AmountRequired;
 use nockapp_grpc::pb::public::v2::{TransactionDetails, TransactionOutput};
-use nockchain_types::tx_engine::v1::tx::Lock;
-use nockvm::ext::NounExt;
-use nockvm::mem::NockStack;
-use nockvm::noun::Noun;
-use noun_serde::NounDecode;
 
 use crate::log::LogLine;
 use crate::registry::{Payment, Registry, Reject};
 
-/// Words for cueing one lock jam. A full Nock stack is gigabytes; a lock noun is small.
-const CUE_STACK_WORDS: usize = 1 << 18;
-
-/// Lock-root spelling of [`TREASURY`]. Nockchain note names use this form.
+/// Lock-root spelling of [`TREASURY`]. v1 public details publish this as the
+/// output note name.
 pub const TREASURY_LOCK_ROOT: &str =
     "A3LoWjxurwiyzhkv8sgDv2MVu9PwgWHmqoncXw9GEQ5M3qx46svvadE";
 
@@ -90,56 +83,13 @@ impl std::fmt::Display for VerifyFault {
     }
 }
 
-/// A treasury output is one whose lock hash is [`TREASURY_LOCK_ROOT`].
+/// A treasury output is one whose note name is [`TREASURY_LOCK_ROOT`].
 ///
-/// When the output carries a `lock` jam, that hash is the check. The note name
-/// is accepted only when no lock jam is present, and only when it is the lock
-/// root. v1 `GetTransactionDetails` sets the note name to that root. The
-/// treasury address is not a note name.
+/// Public v2 details publish a v1 output's lock root as `note_name_b58`.
+/// The treasury address is not that name. `lock_summary` is only a short
+/// label, so it is not the check.
 pub fn output_pays_treasury(out: &TransactionOutput) -> bool {
-    let jams: Vec<&[u8]> = lock_jams(out);
-    if !jams.is_empty() {
-        return jams.iter().any(|jam| lock_jam_is_treasury(jam));
-    }
     out.note_name_b58.trim() == TREASURY_LOCK_ROOT
-}
-
-fn lock_jams(out: &TransactionOutput) -> Vec<&[u8]> {
-    out.note_data
-        .iter()
-        .flat_map(|data| data.entries.iter())
-        .filter(|entry| entry.key == "lock")
-        .map(|entry| entry.blob.as_slice())
-        .collect()
-}
-
-fn lock_jam_is_treasury(jam: &[u8]) -> bool {
-    if jam.is_empty() {
-        return false;
-    }
-    let mut stack = NockStack::new(CUE_STACK_WORDS, 0);
-    let Ok(noun) = Noun::cue_bytes_slice(&mut stack, jam) else {
-        return false;
-    };
-    let space = stack.noun_space();
-    let Some(lock) = decode_lock(&noun, &space) else {
-        return false;
-    };
-    lock.hash()
-        .ok()
-        .is_some_and(|hash| hash.to_base58() == TREASURY_LOCK_ROOT)
-}
-
-/// `%lock` note-data values are `jam([%0 lock])`.
-fn decode_lock(noun: &Noun, space: &nockvm::noun::NounSpace) -> Option<Lock> {
-    if let Ok(cell) = noun.in_space(space).as_cell() {
-        if let Ok(tag) = cell.head().as_atom().and_then(|atom| atom.as_u64()) {
-            if tag == 0 {
-                return Lock::from_noun(&cell.tail().noun(), space).ok();
-            }
-        }
-    }
-    Lock::from_noun(noun, space).ok()
 }
 
 pub fn output_amount_nicks(out: &TransactionOutput) -> Option<u64> {
@@ -158,25 +108,12 @@ pub fn sum_treasury_outputs(details: &TransactionDetails) -> u64 {
         .fold(0u64, |sum, nicks| sum.saturating_add(nicks))
 }
 
-/// UTF-8 `name` entries on outputs that pay the treasury.
-pub fn committed_names(details: &TransactionDetails) -> Vec<String> {
-    let mut names = Vec::new();
-    for out in details.outputs.iter().filter(|out| output_pays_treasury(out)) {
-        let Some(data) = &out.note_data else {
-            continue;
-        };
-        for entry in data.entries.iter().filter(|entry| entry.key == "name") {
-            let Ok(text) = std::str::from_utf8(&entry.blob) else {
-                continue;
-            };
-            let text = text.trim();
-            if text.is_empty() || names.iter().any(|seen| seen == text) {
-                continue;
-            }
-            names.push(text.to_string());
-        }
-    }
-    names
+/// Names committed on treasury outputs.
+///
+/// Public v2 `GetTransactionDetails` does not include note-data, so a
+/// transaction read from that API commits no name here.
+pub fn committed_names(_details: &TransactionDetails) -> Vec<String> {
+    Vec::new()
 }
 
 pub fn name_committed(names: &[String], name: &str) -> bool {
@@ -189,20 +126,9 @@ pub fn buried(tip: u64, height: u64, depth: u64) -> bool {
 
 /// Who authorized a spend, in the form the registrar compares to `owner`.
 ///
-/// v1 inputs publish the Schnorr pubkey that signed. The owner must be one of
-/// those keys. A v0 input publishes no signer; the owner must then be the
-/// base58 name of a note the transaction spent. Either way a stranger's
-/// string is absent, so they cannot attach their own name to this fee.
+/// Public v2 inputs publish the base58 name of the spent note, not the
+/// Schnorr pubkey. The owner must be one of those names.
 pub fn payers_of(details: &TransactionDetails) -> Vec<String> {
-    let signers = distinct_labels(details.inputs.iter().flat_map(|input| {
-        input
-            .signer_pubkey_b58
-            .iter()
-            .map(String::as_str)
-    }));
-    if !signers.is_empty() {
-        return signers;
-    }
     distinct_labels(
         details
             .inputs
@@ -358,49 +284,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_treasury_output_commits_a_name() {
-        let mut treasury = output(TREASURY_LOCK_ROOT, 10);
-        treasury.note_data = Some(note_data("name", b"ab.nock"));
-        let mut other = output("someone-else", 10);
-        other.note_data = Some(note_data("name", b"other.nock"));
+    fn public_details_do_not_carry_a_committed_name() {
         let details = TransactionDetails {
-            outputs: vec![other, treasury],
+            outputs: vec![output(TREASURY_LOCK_ROOT, 10), output("someone-else", 10)],
             ..TransactionDetails::default()
         };
-        let names = committed_names(&details);
-        assert_eq!(names, vec!["ab.nock".to_string()]);
-        assert!(name_committed(&names, "ab.nock"));
-        assert!(!name_committed(&names, "other.nock"));
-    }
-
-    fn note_data(key: &str, blob: &[u8]) -> nockapp_grpc::pb::common::v2::NoteData {
-        nockapp_grpc::pb::common::v2::NoteData {
-            entries: vec![nockapp_grpc::pb::common::v2::NoteDataEntry {
-                key: key.to_string(),
-                blob: blob.to_vec(),
-            }],
-        }
-    }
-
-    #[test]
-    fn a_lock_jam_counts_when_the_note_name_is_a_petname() {
-        let jam = vec![
-            89, 192, 131, 91, 67, 199, 5, 16, 80, 123, 31, 31, 56, 206, 21, 110, 12, 208, 107, 149,
-            170, 221, 211, 6, 127, 207, 1, 246, 160, 145, 71, 68, 129, 100, 202, 24, 64, 128, 175,
-            37, 165, 254, 245, 203, 37, 31, 80, 223, 105, 223, 219, 167, 180, 233, 154, 10,
-        ];
-        let mut out = output("first~last", 40);
-        out.note_data = Some(nockapp_grpc::pb::common::v2::NoteData {
-            entries: vec![nockapp_grpc::pb::common::v2::NoteDataEntry {
-                key: "lock".into(),
-                blob: jam,
-            }],
-        });
-        let details = TransactionDetails {
-            outputs: vec![out],
-            ..TransactionDetails::default()
-        };
-        assert_eq!(sum_treasury_outputs(&details), 40);
+        assert!(committed_names(&details).is_empty());
+        assert!(!name_committed(&[], "ab.nock"));
     }
 
     #[test]
@@ -430,29 +320,36 @@ mod tests {
     }
 
     #[test]
-    fn a_stranger_is_not_a_payer_when_a_signer_is_published() {
-        let details = TransactionDetails {
-            inputs: vec![TransactionInput {
-                note_name_b58: "alice-note".into(),
-                signer_pubkey_b58: vec!["alice-key".into(), "  ".into(), "alice-key".into()],
-                ..TransactionInput::default()
-            }],
-            ..TransactionDetails::default()
-        };
-        let payers = payers_of(&details);
-        assert_eq!(payers, vec!["alice-key".to_string()]);
-        assert!(paid_by(&payers, "alice-key"));
-        assert!(!paid_by(&payers, "alice-note"));
-        assert!(!paid_by(&payers, "mallory"));
-    }
-
-    #[test]
-    fn a_v0_spend_is_from_the_input_note_when_no_signer_is_published() {
+    fn a_stranger_is_not_an_input_note() {
         let details = TransactionDetails {
             inputs: vec![
                 TransactionInput {
                     note_name_b58: "alice-note".into(),
-                    signer_pubkey_b58: vec![],
+                    ..TransactionInput::default()
+                },
+                TransactionInput {
+                    note_name_b58: "  ".into(),
+                    ..TransactionInput::default()
+                },
+                TransactionInput {
+                    note_name_b58: "alice-note".into(),
+                    ..TransactionInput::default()
+                },
+            ],
+            ..TransactionDetails::default()
+        };
+        let payers = payers_of(&details);
+        assert_eq!(payers, vec!["alice-note".to_string()]);
+        assert!(paid_by(&payers, "alice-note"));
+        assert!(!paid_by(&payers, "mallory"));
+    }
+
+    #[test]
+    fn a_spend_is_from_the_input_note() {
+        let details = TransactionDetails {
+            inputs: vec![
+                TransactionInput {
+                    note_name_b58: "alice-note".into(),
                     ..TransactionInput::default()
                 },
                 TransactionInput {

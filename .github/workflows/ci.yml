@@ -26,6 +26,19 @@ jobs:
         with:
           path: nns
 
+      # Cargo fetches jock-nock from sigilante/jock. The default token
+      # cannot read that private repo. JOCK_READ_TOKEN is a classic PAT
+      # with the repo scope, from an account that can read it.
+      - name: Authenticate to sigilante/jock
+        env:
+          JOCK_READ_TOKEN: ${{ secrets.JOCK_READ_TOKEN }}
+        run: |
+          if [ -z "${JOCK_READ_TOKEN}" ]; then
+            echo "JOCK_READ_TOKEN is not set. Add a classic PAT with the repo scope as an Actions secret. See the CI section of the README."
+            exit 1
+          fi
+          git config --global url."https://x-access-token:${JOCK_READ_TOKEN}@github.com/sigilante/".insteadOf "https://github.com/sigilante/"
+
       - name: Read pinned Rust
         id: rust
         run: |

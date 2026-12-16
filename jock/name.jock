@@ -1,37 +1,38 @@
 // Name grammar and fee. Stem is 1..64 bytes of a-z / 0-9, then ".nock".
 // Fee is in nicks. 65536 nicks = 1 NOCK.
 
-func valid_byte(b: @) -> Bool {
-  if b >= 97 {
-    if b <= 122 { true } else { false }
+func valid-byte(b: Byte) -> Bool {
+  let n = b as! @;
+  if n >= 97 {
+    if n <= 122 { true } else { false }
   } else {
-    if b >= 48 {
-      if b <= 57 { true } else { false }
+    if n >= 48 {
+      if n <= 57 { true } else { false }
     } else {
       false
     }
   }
 };
 
-func stem_ok(bs: List<@>, left: @) -> Bool {
+func stem-ok(bs: List<Byte>, left: @) -> Bool {
   if left == 0 {
     true
   } else {
     match bs {
-      (h, t) => if valid_byte(h) { stem_ok(t, left - 1) } else { false },
+      (h, t) => if valid-byte(h) { stem-ok(t, left - 1) } else { false },
       _ => false,
     }
   }
 };
 
-func valid_name(name: String) -> Bool {
+func valid-name(name: String) -> Bool {
   if name.ends-with(".nock") {
     let n = name.len();
     if n <= 5 {
       false
     } else {
       let stem = n - 5;
-      if stem > 64 { false } else { stem_ok(name.bytes(), stem) }
+      if stem > 64 { false } else { stem-ok(name.bytes(), stem) }
     }
   } else {
     false
@@ -39,7 +40,7 @@ func valid_name(name: String) -> Bool {
 };
 
 func fee(name: String) -> @ {
-  if not valid_name(name) {
+  if not valid-name(name) {
     0
   } else {
     let n = name.len() - 5;

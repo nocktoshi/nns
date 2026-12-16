@@ -5,14 +5,9 @@
 // This function compares the payment atoms. It does not decode a signature.
 
 import name;
-import hoon;
-
-func treasury() -> String {
-  "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5"
-};
 
 struct Payment {
-  tx_id: String,
+  tx-id: String,
   amount: @,
   treasury: String,
 };
@@ -20,7 +15,7 @@ struct Payment {
 struct Entry {
   name: String,
   owner: String,
-  tx_id: String,
+  tx-id: String,
 };
 
 struct Reg {
@@ -29,11 +24,11 @@ struct Reg {
 };
 
 enum Reject {
-  bad_name,
-  wrong_treasury,
+  bad-name,
+  wrong-treasury,
   underpaid,
-  payment_reused,
-  name_taken,
+  payment-reused,
+  name-taken,
 };
 
 enum Outcome {
@@ -41,89 +36,93 @@ enum Outcome {
   err(Reject),
 };
 
-func spent_has(ids: List<String>, tx: String) -> Bool {
+func treasury() -> String {
+  "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5"
+};
+
+func spent-has(ids: List<String>, tx: String) -> Bool {
   match ids {
-    (h, t) => if h === tx { true } else { spent_has(t, tx) },
+    (h, t) => if h === tx { true } else { spent-has(t, tx) },
     _ => false,
   }
 };
 
-func name_has(entries: List<Entry>, name: String) -> Bool {
+func name-has(entries: List<Entry>, nm: String) -> Bool {
   match entries {
-    (h, t) => if h.name === name { true } else { name_has(t, name) },
+    (h, t) => if h.name === nm { true } else { name-has(t, nm) },
     _ => false,
   }
 };
 
-func append_entry(xs: List<Entry>, e: Entry) -> List<Entry> {
+func append-entry(xs: List<Entry>, e: Entry) -> List<Entry> {
   match xs {
-    (h, t) => (h, append_entry(t, e)),
+    (h, t) => (h, append-entry(t, e)),
     _ => [e],
   }
 };
 
-func append_id(xs: List<String>, tx: String) -> List<String> {
+func append-id(xs: List<String>, tx: String) -> List<String> {
   match xs {
-    (h, t) => (h, append_id(t, tx)),
+    (h, t) => (h, append-id(t, tx)),
     _ => [tx],
   }
 };
 
-func fnv_byte(h: @, b: @) -> @ {
+func fnv-byte(h: @, b: @) -> @ {
   hoon.end(64, hoon.mul(hoon.mix(h, b), 1099511628211))
 };
 
-func fnv_bytes(h: @, bs: List<@>) -> @ {
+func fnv-bytes(h: @, bs: List<Byte>) -> @ {
   match bs {
-    (b, t) => fnv_bytes(fnv_byte(h, b), t),
+    (b, t) => fnv-bytes(fnv-byte(h, b as! @), t),
     _ => h,
   }
 };
 
-func fnv_entry(h: @, e: Entry) -> @ {
-  let h1 = fnv_byte(fnv_bytes(h, e.name.bytes()), 255);
-  let h2 = fnv_byte(fnv_bytes(h1, e.owner.bytes()), 255);
-  fnv_byte(fnv_bytes(h2, e.tx_id.bytes()), 255)
+func fnv-entry(h: @, e: Entry) -> @ {
+  let h1 = fnv-byte(fnv-bytes(h, e.name.bytes()), 255);
+  let h2 = fnv-byte(fnv-bytes(h1, e.owner.bytes()), 255);
+  fnv-byte(fnv-bytes(h2, e.tx-id.bytes()), 255)
 };
 
-func fnv_entries(h: @, entries: List<Entry>) -> @ {
+func fnv-entries(h: @, entries: List<Entry>) -> @ {
   match entries {
-    (e, t) => fnv_entries(fnv_entry(h, e), t),
+    (e, t) => fnv-entries(fnv-entry(h, e), t),
     _ => h,
   }
 };
 
 func root(reg: Reg) -> @ {
-  fnv_entries(14695981039346656037, reg.entries)
+  fnv-entries(14695981039346656037, reg.entries)
 };
 
-func lookup(reg: Reg, name: String) -> Entry? {
+func lookup(reg: Reg, nm: String) -> Entry? {
   match reg.entries {
-    (h, t) => if h.name === name { h } else { lookup(Reg(entries: t, spent: ~), name) },
+    (h, t) => if h.name === nm { h } else { lookup(Reg(entries: t, spent: ~), nm) },
     _ => ~,
   }
 };
 
-func apply(reg: Reg, name: String, owner: String, pay: Payment) -> Outcome {
-  if not valid_name(name) {
-    Outcome.err(Reject.bad_name)
+func apply(reg: Reg, nm: String, owner: String, pay: Payment) -> Outcome {
+  if not name.valid-name(nm) {
+    Outcome.err(Reject.bad-name)
   } else {
     if not (pay.treasury === treasury()) {
-      Outcome.err(Reject.wrong_treasury)
+      Outcome.err(Reject.wrong-treasury)
     } else {
-      if pay.amount < fee(name) {
+      if pay.amount < name.fee(nm) {
         Outcome.err(Reject.underpaid)
       } else {
-        if spent_has(reg.spent, pay.tx_id) {
-          Outcome.err(Reject.payment_reused)
+        if spent-has(reg.spent, pay.tx-id) {
+          Outcome.err(Reject.payment-reused)
         } else {
-          if name_has(reg.entries, name) {
-            Outcome.err(Reject.name_taken)
+          if name-has(reg.entries, nm) {
+            Outcome.err(Reject.name-taken)
           } else {
-            let entry = Entry(name: name, owner: owner, tx_id: pay.tx_id);
+            let entry = Entry(name: nm, owner: owner, tx-id: pay.tx-id);
             Outcome.ok(Reg(
-              entries: append_entry(reg.entries, entry),
-              spent: append_id(reg.spent, pay.tx_id),
+              entries: append-entry(reg.entries, entry),
+              spent: append-id(reg.spent, pay.tx-id),
             ))
           }
         }

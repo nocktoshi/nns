@@ -1,8 +1,8 @@
 //! NNS registrar.
 //!
-//! The registry transition lives in `jock/registry.jock`. Until `jockc`
-//! emits a jam, [`registry`] executes that transition. The HTTP process
-//! is the first registrar: it reads a Nockchain spend, pokes only when the
+//! The registry transition is the jammed kernel in `jock/kernel.jam`,
+//! compiled from [`jock/registry.jock`](../jock/registry.jock). The HTTP
+//! process reads a Nockchain spend, pokes that kernel only when the
 //! treasury sum covers the fee, and appends the step to a public log.
 
 use serde::Deserialize;
@@ -94,6 +94,8 @@ Environment:
     }
     false
 }
+
+mod kern;
 
 pub mod admission;
 pub mod api;

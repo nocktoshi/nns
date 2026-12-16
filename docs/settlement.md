@@ -1,6 +1,6 @@
 # Settlement decision
 
-Written before the Jock kernel. This is the interface the registrar, the public fee check, and a future chain admission rule all share. Channel pin for the language: Jock `%rc`, reference generated 2026-12-01 from `sigilante/jock` commit `a021350`. That repository is private and `jockc` is not installed here. Until a jam is produced from that pin, the process executes [`src/registry.rs`](../src/registry.rs), which is the same transition as [`jock/registry.jock`](../jock/registry.jock), locked by [`spec/vectors.json`](../spec/vectors.json).
+This is the interface the registrar, the public fee check, and a future chain admission rule all share. The registrar executes [`jock/kernel.jam`](../jock/kernel.jam), sealed by `jonk` from `sigilante/jock` commit `86d580c` on the `%rc` channel. [`spec/vectors.json`](../spec/vectors.json) locks that jam.
 
 ## One registration
 

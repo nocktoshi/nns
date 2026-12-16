@@ -1,11 +1,12 @@
 // NockApp kernel. `apply` in registry.jock is the transition a proof
 // covers. This file only threads that function through load, peek, and poke.
 
+import name;
 import registry;
 
 enum Effect {
   registered(@),
-  rejected(Reject),
+  rejected(registry.Reject),
 };
 
 enum Query {
@@ -17,47 +18,51 @@ enum Query {
 struct Request {
   name: String,
   owner: String,
-  tx_id: String,
+  tx-id: String,
   amount: @,
   treasury: String,
 };
 
 struct KS {
-  entries: List<Entry>,
+  entries: List<registry.Entry>,
   spent: List<String>,
 };
 
-class Nns(KS) impl Kernel {
+class Nns(KS) impl Kernel<Effect> {
   load(self: Nns, old: *) -> Nns {
     old as! Nns
   };
 
   peek(self: Nns, p: *) -> * {
-    let reg = Reg(entries: self.entries, spent: self.spent);
-    let query = p as? Query;
-    match query {
-      ~ => ~,
-      .fee(n) => fee(n),
-      .root => root(reg),
-      .name(n) => lookup(reg, n) ?? ~,
+    let reg = registry.Reg(entries: self.entries, spent: self.spent);
+    match p {
+      as? Query => {
+        let query = p as! Query;
+        match query {
+          .fee(n) => name.fee(n) as! *,
+          .root => registry.root(reg) as! *,
+          .name(n) => registry.lookup(reg, n) as! *,
+        }
+      },
+      _ => ~,
     }
   };
 
   poke(self: Nns, e: *) -> (List<Effect>, Nns) {
-    let req = e as? Request;
-    match req {
-      ~ => ([Effect.rejected(Reject.bad_name)], self),
-      r => {
-        let pay = Payment(tx_id: r.tx_id, amount: r.amount, treasury: r.treasury);
-        let reg = Reg(entries: self.entries, spent: self.spent);
-        match apply(reg, r.name, r.owner, pay) {
+    match e {
+      as? Request => {
+        let r = e as! Request;
+        let pay = registry.Payment(tx-id: r.tx-id, amount: r.amount, treasury: r.treasury);
+        let reg = registry.Reg(entries: self.entries, spent: self.spent);
+        match registry.apply(reg, r.name, r.owner, pay) {
           .ok(next) => (
-            [Effect.registered(root(next))],
+            [Effect.registered(registry.root(next))],
             Nns(entries: next.entries, spent: next.spent),
           ),
           .err(why) => ([Effect.rejected(why)], self),
         }
       },
+      _ => ([Effect.rejected(registry.Reject.bad-name)], self),
     }
   };
 };

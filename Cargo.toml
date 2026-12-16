@@ -12,10 +12,14 @@ name = "nns"
 path = "src/lib.rs"
 
 [dependencies]
-nockapp-grpc = { git = "https://github.com/nocktoshi/nockchain.git", branch = "dev" }
-nockchain-types = { git = "https://github.com/nocktoshi/nockchain.git", branch = "dev" }
-nockvm = { git = "https://github.com/nocktoshi/nockchain.git", branch = "dev" }
-noun-serde = { git = "https://github.com/nocktoshi/nockchain.git", branch = "dev" }
+nockapp-grpc = { git = "https://github.com/nockchain/nockchain.git", branch = "master" }
+nockchain-types = { git = "https://github.com/nockchain/nockchain.git", branch = "master" }
+nockvm = { git = "https://github.com/nockchain/nockchain.git", branch = "master" }
+# The sealed kernel is jetless under nockvm. jock-nock, from the current
+# sigilante/jock compiler, jets the same hoon arms.
+jock-nock = { git = "https://github.com/sigilante/jock.git", branch = "master" }
+nockasm = { git = "https://github.com/bitemyapp/nockasm.git", rev = "abce9a1b82cea1a32a22eaea110ce2da02f9d668", features = ["sync"] }
+noun-serde = { git = "https://github.com/nockchain/nockchain.git", branch = "master" }
 
 tokio = { version = "1.32", features = ["rt-multi-thread", "macros", "sync", "signal"] }
 tonic = { version = "0.14", features = ["tls-webpki-roots"] }

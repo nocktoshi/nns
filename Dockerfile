@@ -1,12 +1,18 @@
+# syntax=docker/dockerfile:1
 FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl build-essential pkg-config protobuf-compiler libssl-dev \
+    ca-certificates curl build-essential pkg-config protobuf-compiler libssl-dev git \
     && rm -rf /var/lib/apt/lists/*
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly-2026-04-03
 ENV PATH=/root/.cargo/bin:$PATH
+# Cargo fetches jock-nock from the private sigilante/jock repo. The token
+# is a BuildKit secret, not a layer:
+#   docker build --secret id=jock_token,env=GITHUB_TOKEN .
 WORKDIR /src
 COPY . .
-RUN cargo build --release
+RUN --mount=type=secret,id=jock_token \
+    git config --global url."https://x-access-token:$(cat /run/secrets/jock_token)@github.com/sigilante/".insteadOf "https://github.com/sigilante/" \
+    && cargo build --release
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

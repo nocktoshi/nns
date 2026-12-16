@@ -1,6 +1,5 @@
-//! Golden vectors. `spec/vectors.json` is the oracle. The Jock sources are
-//! checked for the same fee constants. Execution is `nns::registry`, the
-//! reading of `jock/registry.jock` until `jockc` can emit a jam.
+//! Golden vectors. `spec/vectors.json` is the oracle. Execution is the
+//! jammed kernel behind `nns::registry`.
 
 use std::fs;
 
@@ -77,10 +76,11 @@ fn spec_vectors_match_the_registry() {
     }
 }
 
-/// `jockc` is not in this tree, so this locks the source instead of running it.
-/// The guards below are the ones a substring check of the fee numerals would miss.
+/// The vectors above run the jam. This only locks the source the jam was
+/// built from: empty stems fail before the byte scan, and apply rejects
+/// in the frozen order.
 #[test]
-fn jock_sources_match_the_rust_reading() {
+fn jock_sources_keep_the_reject_order() {
     let root = env!("CARGO_MANIFEST_DIR");
     let name = fs::read_to_string(format!("{root}/jock/name.jock")).unwrap();
     let registry = fs::read_to_string(format!("{root}/jock/registry.jock")).unwrap();
@@ -88,23 +88,23 @@ fn jock_sources_match_the_rust_reading() {
     for needle in ["327680000", "32768000", "6553600"] {
         assert!(name.contains(needle), "{needle} missing from name.jock");
     }
-    for needle in ["b >= 97", "b <= 122", "b >= 48", "b <= 57", "if n <= 5", "stem > 64"] {
+    for needle in ["n >= 97", "n <= 122", "n >= 48", "n <= 57", "if n <= 5", "stem > 64"] {
         assert!(name.contains(needle), "{needle} missing from name.jock");
     }
     let empty_stem = name.find("if n <= 5").unwrap();
-    let scan = name.find("stem_ok(name.bytes()").unwrap();
+    let scan = name.find("stem-ok(name.bytes()").unwrap();
     assert!(
         empty_stem < scan,
-        "an empty stem must be rejected before stem_ok"
+        "an empty stem must be rejected before stem-ok"
     );
     assert!(registry.contains(TREASURY));
     assert!(registry.contains("hoon.mul(hoon.mix(h, b)"));
     let apply = registry.split("func apply").nth(1).unwrap();
-    let valid = apply.find("not valid_name").unwrap();
+    let valid = apply.find("not name.valid-name").unwrap();
     let treasury = apply.find("pay.treasury").unwrap();
-    let amount = apply.find("pay.amount < fee").unwrap();
-    let spent = apply.find("spent_has").unwrap();
-    let taken = apply.find("name_has").unwrap();
+    let amount = apply.find("pay.amount < name.fee").unwrap();
+    let spent = apply.find("spent-has").unwrap();
+    let taken = apply.find("name-has").unwrap();
     assert!(valid < treasury && treasury < amount && amount < spent && spent < taken);
-    assert!(kernel.contains("apply("));
+    assert!(kernel.contains("registry.apply("));
 }

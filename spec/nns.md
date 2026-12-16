@@ -52,4 +52,4 @@ Chain admission does not exist. `GET /admission` says so. The registrar stays th
 
 ## Freeze
 
-This page and [vectors.json](vectors.json) are the frozen rules. Genesis is the empty registry. The jam hash is pending: `jockc` from `sigilante/jock` commit `a021350` is not in this tree, so no jam has been emitted. Until that jam exists and passes the vectors, the process runs the reading in [../src/registry.rs](../src/registry.rs). A jam replaces that reading only when the vectors still pass. The review of the Jock text and the fee rule is [../docs/audit.md](../docs/audit.md).
+This page and [vectors.json](vectors.json) are the frozen rules. Genesis is the empty registry. The process runs [../jock/kernel.jam](../jock/kernel.jam), sealed by `jonk` from `sigilante/jock` commit `86d580c`. The review of the Jock text and the fee rule is [../docs/audit.md](../docs/audit.md).
