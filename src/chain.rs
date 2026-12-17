@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use nockapp_grpc::pb::common::v1::{Base58Hash, PageRequest};
 use nockapp_grpc::pb::public::v2::nockchain_block_service_client::NockchainBlockServiceClient;
 use nockapp_grpc::pb::public::v2::{
-    get_blocks_response, get_transaction_block_response, get_transaction_details_response,
-    GetBlocksRequest, GetTransactionBlockRequest, GetTransactionDetailsRequest,
+    get_blocks_response, get_transaction_details_response, GetBlocksRequest,
+    GetTransactionDetailsRequest,
 };
 
 use crate::fee::{committed_names, payers_of, sum_treasury_outputs, ChainSpend};
@@ -235,17 +235,17 @@ const RATE_LIMIT_MESSAGE: &str =
 /// what actually happened.
 macro_rules! retry_rpc {
     ($call:expr) => {{
-        let mut wait = std::time::Duration::from_millis(500);
+        let mut wait = std::time::Duration::from_millis(200);
         let mut outcome = Err(ObserveError::Unavailable(RATE_LIMIT_MESSAGE.into()));
-        for attempt in 1..=6 {
+        for attempt in 1..=4 {
             match $call.await {
                 Ok(value) => {
                     outcome = Ok(value);
                     break;
                 }
-                Err(err) if is_rate_limited(&err) && attempt < 6 => {
+                Err(err) if is_rate_limited(&err) && attempt < 4 => {
                     tokio::time::sleep(wait).await;
-                    wait = (wait * 2).min(std::time::Duration::from_secs(8));
+                    wait = (wait * 2).min(std::time::Duration::from_millis(800));
                 }
                 Err(err) => {
                     outcome = Err(status_error(err));
@@ -355,7 +355,6 @@ async fn scan_for_payment(
                 {
                     return Ok(found);
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             }
         }
         if older_than_reservation || next.is_empty() || next == page_token {
@@ -379,28 +378,44 @@ async fn read_spend(
     tx_id: &str,
     tip: u64,
 ) -> Result<Observed, ObserveError> {
-    let height = block_height(client, tx_id).await?;
-    let (amount, payers, names) = match height {
-        Some(_) => {
-            let details = transaction_details(client, tx_id).await?;
-            (
-                sum_treasury_outputs(&details),
-                payers_of(&details),
-                committed_names(&details),
-            )
-        }
-        None => (0, Vec::new(), Vec::new()),
+    // Details carry the block height, so the scan does not also call
+    // GetTransactionBlock for every recent transaction.
+    let req = GetTransactionDetailsRequest {
+        tx_id: Some(Base58Hash {
+            hash: tx_id.to_string(),
+        }),
     };
-    Ok(Observed {
-        spend: ChainSpend {
-            tx_id: tx_id.to_string(),
-            amount,
-            block_height: height,
-            payers,
-            names,
-        },
-        tip,
-    })
+    let res = retry_rpc!(client.get_transaction_details(req.clone()))?.into_inner();
+    match res.result {
+        Some(get_transaction_details_response::Result::Details(details)) => Ok(Observed {
+            spend: ChainSpend {
+                tx_id: tx_id.to_string(),
+                amount: sum_treasury_outputs(&details),
+                block_height: Some(details.height),
+                payers: payers_of(&details),
+                names: committed_names(&details),
+            },
+            tip,
+        }),
+        Some(get_transaction_details_response::Result::Pending(_)) => Ok(Observed {
+            spend: ChainSpend {
+                tx_id: tx_id.to_string(),
+                amount: 0,
+                block_height: None,
+                payers: Vec::new(),
+                names: Vec::new(),
+            },
+            tip,
+        }),
+        Some(get_transaction_details_response::Result::Error(err)) => {
+            if err.message.to_ascii_lowercase().contains("not found") {
+                Err(ObserveError::NotFound)
+            } else {
+                Err(ObserveError::Unavailable(err.message))
+            }
+        }
+        None => Err(ObserveError::NotFound),
+    }
 }
 
 async fn observe_rpc(endpoint: &str, tx_id: &str) -> Result<Observed, ObserveError> {
@@ -408,28 +423,7 @@ async fn observe_rpc(endpoint: &str, tx_id: &str) -> Result<Observed, ObserveErr
         .await
         .map_err(|err| ObserveError::Unavailable(format!("block service connect failed: {err}")))?;
     let tip = tip_height(&mut client).await?;
-    let block_height = block_height(&mut client, tx_id).await?;
-    let (amount, payers, names) = match block_height {
-        Some(_) => {
-            let details = transaction_details(&mut client, tx_id).await?;
-            (
-                sum_treasury_outputs(&details),
-                payers_of(&details),
-                committed_names(&details),
-            )
-        }
-        None => (0, Vec::new(), Vec::new()),
-    };
-    Ok(Observed {
-        spend: ChainSpend {
-            tx_id: tx_id.to_string(),
-            amount,
-            block_height,
-            payers,
-            names,
-        },
-        tip,
-    })
+    read_spend(&mut client, tx_id, tip).await
 }
 
 async fn tip_height(
@@ -447,54 +441,6 @@ async fn tip_height(
         Some(get_blocks_response::Result::Blocks(blocks)) => Ok(blocks.current_height),
         Some(get_blocks_response::Result::Error(err)) => Err(ObserveError::Unavailable(err.message)),
         None => Err(ObserveError::Unavailable("empty GetBlocks response".into())),
-    }
-}
-
-async fn block_height(
-    client: &mut NockchainBlockServiceClient<tonic::transport::Channel>,
-    tx_id: &str,
-) -> Result<Option<u64>, ObserveError> {
-    let req = GetTransactionBlockRequest {
-        tx_id: Some(Base58Hash {
-            hash: tx_id.to_string(),
-        }),
-    };
-    let res = retry_rpc!(client.get_transaction_block(req.clone()))?.into_inner();
-    match res.result {
-        Some(get_transaction_block_response::Result::Block(block)) => Ok(Some(block.height)),
-        Some(get_transaction_block_response::Result::Pending(_)) => Ok(None),
-        Some(get_transaction_block_response::Result::Error(err)) => {
-            if err.message.to_ascii_lowercase().contains("not found") {
-                Err(ObserveError::NotFound)
-            } else {
-                Err(ObserveError::Unavailable(err.message))
-            }
-        }
-        None => Err(ObserveError::NotFound),
-    }
-}
-
-async fn transaction_details(
-    client: &mut NockchainBlockServiceClient<tonic::transport::Channel>,
-    tx_id: &str,
-) -> Result<nockapp_grpc::pb::public::v2::TransactionDetails, ObserveError> {
-    let req = GetTransactionDetailsRequest {
-        tx_id: Some(Base58Hash {
-            hash: tx_id.to_string(),
-        }),
-    };
-    let res = retry_rpc!(client.get_transaction_details(req.clone()))?.into_inner();
-    match res.result {
-        Some(get_transaction_details_response::Result::Details(details)) => Ok(details),
-        Some(get_transaction_details_response::Result::Pending(_)) => Err(ObserveError::Unavailable(
-            format!("tx {tx_id} is in a block but its details are still pending"),
-        )),
-        Some(get_transaction_details_response::Result::Error(err)) => {
-            Err(ObserveError::Unavailable(err.message))
-        }
-        None => Err(ObserveError::Unavailable(format!(
-            "empty transaction details for {tx_id}"
-        ))),
     }
 }
 
