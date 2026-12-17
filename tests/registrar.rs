@@ -404,6 +404,59 @@ async fn the_public_resolver_matches_api_nocknames() {
 }
 
 #[tokio::test]
+async fn one_transaction_registers_one_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = log::default_path(dir.path());
+    // Public transaction details carry no committed name, so both verifies
+    // see this spend. The amount covers two short-name fees.
+    let chain = ChainView::scripted(
+        100,
+        [ChainSpend {
+            tx_id: "tx1".into(),
+            amount: SHORT * 2,
+            block_height: Some(50),
+            payers: vec![ALICE.into()],
+            names: vec![],
+        }],
+    );
+    let state = AppState::boot(log_path.clone(), chain.clone(), fee::FINALITY_DEPTH)
+        .await
+        .unwrap();
+    let router = api::router(state);
+
+    let (status, first) = finalize(router.clone(), "ab.nock", ALICE).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["registration"]["txHash"], "tx1");
+
+    let (status, second) = finalize(router.clone(), "cd.nock", ALICE).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(second["error"], "payment reused");
+
+    let (status, body) = call(router.clone(), get("/resolve?name=ab.nock")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["address"], ALICE);
+    let (status, body) = call(router.clone(), get("/resolve?name=cd.nock")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "Name not registered");
+    let (status, body) = call(router, get("/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["size"], 1);
+
+    let rebooted = AppState::boot(log_path, chain, fee::FINALITY_DEPTH)
+        .await
+        .unwrap();
+    assert_eq!(
+        rebooted.lookup("ab.nock").unwrap().unwrap().owner,
+        ALICE
+    );
+    assert!(rebooted.lookup("cd.nock").unwrap().is_none());
+    let router = api::router(rebooted);
+    let (status, second) = finalize(router, "cd.nock", ALICE).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(second["error"], "payment reused");
+}
+
+#[tokio::test]
 async fn a_corrupt_log_refuses_to_boot() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log.jsonl");

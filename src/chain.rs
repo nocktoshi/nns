@@ -83,11 +83,14 @@ impl ChainView {
 
     /// Spends whose committed name and payer match. `/verify` has no tx id;
     /// the registrar finds the fee from the address and the name.
+    /// `min_amount` is the fee in nicks. Newest block first, and the scan
+    /// stops at the first spend that covers it.
     pub async fn candidates(
         &self,
         owner: &str,
         name: &str,
         not_before_ms: u64,
+        min_amount: u64,
     ) -> Result<Vec<Observed>, ObserveError> {
         match self {
             Self::Closed => Err(ObserveError::Unavailable(
@@ -100,21 +103,32 @@ impl ChainView {
                 let tip = *tip.lock().map_err(|_| {
                     ObserveError::Unavailable("scripted chain lock poisoned".into())
                 })?;
+                let mut matched: Vec<_> = spends
+                    .values()
+                    .filter(|spend| {
+                        crate::fee::name_accepted(&spend.names, name)
+                            && crate::fee::paid_by(&spend.payers, owner)
+                    })
+                    .cloned()
+                    .collect();
+                matched.sort_by(newer_first);
                 let mut found = Vec::new();
-                for spend in spends.values() {
-                    if crate::fee::name_accepted(&spend.names, name)
-                        && crate::fee::paid_by(&spend.payers, owner)
-                    {
-                        found.push(Observed {
-                            spend: spend.clone(),
+                for spend in matched {
+                    if note_candidate(
+                        &mut found,
+                        Observed {
+                            spend,
                             tip,
-                        });
+                        },
+                        min_amount,
+                    ) {
+                        break;
                     }
                 }
                 Ok(found)
             }
             Self::Rpc { endpoint } => {
-                scan_for_payment(endpoint, owner, name, not_before_ms).await
+                scan_for_payment(endpoint, owner, name, not_before_ms, min_amount).await
             }
         }
     }
@@ -205,13 +219,86 @@ pub async fn verify_file(
 const SCAN_PAGE: u32 = 25;
 const SCAN_TX_CAP: usize = 400;
 
+fn is_rate_limited(err: &tonic::Status) -> bool {
+    let message = err.message().to_ascii_lowercase();
+    err.code() == tonic::Code::ResourceExhausted
+        || message.contains("429")
+        || message.contains("too many requests")
+        || message.contains("invalid compression flag")
+}
+
+const RATE_LIMIT_MESSAGE: &str =
+    "the Nockchain node is rate limiting requests; wait a moment and try again";
+
+/// A public node answers HTTP 429 with a body tonic tries to read as gRPC,
+/// which surfaces as "invalid compression flag: 101". Retry those, then say
+/// what actually happened.
+macro_rules! retry_rpc {
+    ($call:expr) => {{
+        let mut wait = std::time::Duration::from_millis(500);
+        let mut outcome = Err(ObserveError::Unavailable(RATE_LIMIT_MESSAGE.into()));
+        for attempt in 1..=6 {
+            match $call.await {
+                Ok(value) => {
+                    outcome = Ok(value);
+                    break;
+                }
+                Err(err) if is_rate_limited(&err) && attempt < 6 => {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(std::time::Duration::from_secs(8));
+                }
+                Err(err) => {
+                    outcome = Err(status_error(err));
+                    break;
+                }
+            }
+        }
+        outcome
+    }};
+}
+
+fn status_error(err: tonic::Status) -> ObserveError {
+    if err.code() == tonic::Code::NotFound {
+        ObserveError::NotFound
+    } else if is_rate_limited(&err) {
+        ObserveError::Unavailable(RATE_LIMIT_MESSAGE.into())
+    } else {
+        ObserveError::Unavailable(err.to_string())
+    }
+}
+
+/// A spend with no block is newer than one in a block. Higher blocks are newer.
+fn newer_first(left: &ChainSpend, right: &ChainSpend) -> std::cmp::Ordering {
+    match (left.block_height, right.block_height) {
+        (None, None) => left.tx_id.cmp(&right.tx_id),
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(left_height), Some(right_height)) => right_height
+            .cmp(&left_height)
+            .then_with(|| left.tx_id.cmp(&right.tx_id)),
+    }
+}
+
+/// Record one payer spend. A zero treasury sum is not a payment. Returns
+/// true once the spend covers `min_amount`, which ends the scan.
+fn note_candidate(found: &mut Vec<Observed>, observed: Observed, min_amount: u64) -> bool {
+    if observed.spend.amount == 0 {
+        return false;
+    }
+    let enough = observed.spend.amount >= min_amount;
+    found.push(observed);
+    enough
+}
+
 /// Walk recent blocks until the reservation time and collect spends that
-/// commit `name` from `owner`. `GetBlocks` is newest-first.
+/// commit `name` from `owner`. `GetBlocks` is newest-first. Returns as soon
+/// as one spend covers `min_amount`.
 async fn scan_for_payment(
     endpoint: &str,
     owner: &str,
     name: &str,
     not_before_ms: u64,
+    min_amount: u64,
 ) -> Result<Vec<Observed>, ObserveError> {
     let mut client = NockchainBlockServiceClient::connect(endpoint.to_string())
         .await
@@ -228,11 +315,7 @@ async fn scan_for_payment(
                 ..PageRequest::default()
             }),
         };
-        let res = client
-            .get_blocks(req)
-            .await
-            .map_err(status_error)?
-            .into_inner();
+        let res = retry_rpc!(client.get_blocks(req.clone()))?.into_inner();
         let blocks = match res.result {
             Some(get_blocks_response::Result::Blocks(blocks)) => blocks,
             Some(get_blocks_response::Result::Error(err)) => {
@@ -268,9 +351,11 @@ async fn scan_for_payment(
                 };
                 if crate::fee::name_accepted(&observed.spend.names, name)
                     && crate::fee::paid_by(&observed.spend.payers, owner)
+                    && note_candidate(&mut found, observed, min_amount)
                 {
-                    found.push(observed);
+                    return Ok(found);
                 }
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             }
         }
         if older_than_reservation || next.is_empty() || next == page_token {
@@ -347,14 +432,6 @@ async fn observe_rpc(endpoint: &str, tx_id: &str) -> Result<Observed, ObserveErr
     })
 }
 
-fn status_error(err: tonic::Status) -> ObserveError {
-    if err.code() == tonic::Code::NotFound {
-        ObserveError::NotFound
-    } else {
-        ObserveError::Unavailable(err.to_string())
-    }
-}
-
 async fn tip_height(
     client: &mut NockchainBlockServiceClient<tonic::transport::Channel>,
 ) -> Result<u64, ObserveError> {
@@ -365,11 +442,7 @@ async fn tip_height(
             ..PageRequest::default()
         }),
     };
-    let res = client
-        .get_blocks(req)
-        .await
-        .map_err(status_error)?
-        .into_inner();
+    let res = retry_rpc!(client.get_blocks(req.clone()))?.into_inner();
     match res.result {
         Some(get_blocks_response::Result::Blocks(blocks)) => Ok(blocks.current_height),
         Some(get_blocks_response::Result::Error(err)) => Err(ObserveError::Unavailable(err.message)),
@@ -386,11 +459,7 @@ async fn block_height(
             hash: tx_id.to_string(),
         }),
     };
-    let res = client
-        .get_transaction_block(req)
-        .await
-        .map_err(status_error)?
-        .into_inner();
+    let res = retry_rpc!(client.get_transaction_block(req.clone()))?.into_inner();
     match res.result {
         Some(get_transaction_block_response::Result::Block(block)) => Ok(Some(block.height)),
         Some(get_transaction_block_response::Result::Pending(_)) => Ok(None),
@@ -414,11 +483,7 @@ async fn transaction_details(
             hash: tx_id.to_string(),
         }),
     };
-    let res = client
-        .get_transaction_details(req)
-        .await
-        .map_err(status_error)?
-        .into_inner();
+    let res = retry_rpc!(client.get_transaction_details(req.clone()))?.into_inner();
     match res.result {
         Some(get_transaction_details_response::Result::Details(details)) => Ok(details),
         Some(get_transaction_details_response::Result::Pending(_)) => Err(ObserveError::Unavailable(
@@ -430,5 +495,57 @@ async fn transaction_details(
         None => Err(ObserveError::Unavailable(format!(
             "empty transaction details for {tx_id}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_429_body_is_a_rate_limit() {
+        let err = tonic::Status::internal(
+            "protocol error: received message with invalid compression flag: 101 (valid flags are 0 and 1) while receiving response with status: 429 Too Many Requests",
+        );
+        assert!(is_rate_limited(&err));
+        assert!(matches!(
+            status_error(err),
+            ObserveError::Unavailable(message) if message == RATE_LIMIT_MESSAGE
+        ));
+    }
+
+    fn spend(tx_id: &str, amount: u64, height: Option<u64>, payer: &str, name: &str) -> ChainSpend {
+        ChainSpend {
+            tx_id: tx_id.into(),
+            amount,
+            block_height: height,
+            payers: vec![payer.into()],
+            names: if name.is_empty() {
+                Vec::new()
+            } else {
+                vec![name.into()]
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn scripted_candidates_stop_at_the_first_covering_spend() {
+        let chain = ChainView::scripted(
+            100,
+            [
+                spend("older-enough", 100, Some(10), "alice", ""),
+                spend("newest-short", 40, Some(40), "alice", ""),
+                spend("enough", 100, Some(30), "alice", ""),
+                spend("zero", 0, Some(50), "alice", ""),
+                spend("other-payer", 100, Some(90), "bob", ""),
+                spend("other-name", 100, Some(80), "alice", "zz.nock"),
+            ],
+        );
+        let found = chain.candidates("alice", "ab.nock", 0, 100).await.unwrap();
+        let ids: Vec<_> = found
+            .iter()
+            .map(|hit| hit.spend.tx_id.as_str())
+            .collect();
+        assert_eq!(ids, ["newest-short", "enough"]);
     }
 }

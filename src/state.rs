@@ -257,7 +257,7 @@ impl AppState {
         }
         let found = self
             .chain
-            .candidates(address, name, pending.timestamp)
+            .candidates(address, name, pending.timestamp, due)
             .await
             .map_err(|err| match err {
                 ObserveError::NotFound => {
