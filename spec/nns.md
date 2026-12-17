@@ -42,11 +42,11 @@ The kernel is the same function at every stage. What changes is who can lie abou
 
 At launch the registrar is the only writer. It refuses a poke until a Nockchain spend to the treasury is buried by 10 blocks, the owner authorized that spend, the spend commits this name, and the sum covers the fee. An output pays the treasury when its `lock` note-data jam hashes to `A3LoWjxurwiyzhkv8sgDv2MVu9PwgWHmqoncXw9GEQ5M3qx46svvadE`. With no lock jam, the note name must be that lock root. The treasury address is not a note name. The kernel still receives only the address.
 
-The name is the UTF-8 `name` entry on that treasury output. The spend must commit exactly one distinct name, and it must be the name being registered. A third party who can see the tx id cannot choose a different name.
+The name being registered is the name in `POST /register` and `POST /verify`. Public transaction details do not include note-data, so they do not show a committed name. When an observation does list names, it must be exactly that one name.
 
-The owner is the base58 Schnorr pubkey in `signer_pubkey_b58` on an input of `tx-id`. When the transaction publishes no signer, the owner is the base58 name of an input note. A string that appears in neither place did not pay, and the registrar answers `payment is not from the owner`. The kernel does not decode the signature. The registrar and the public verifier trust the signer list the node parsed.
+The owner is the base58 name of an input note. A string that is not one of those names did not pay, and the registrar answers `payment is not from the owner`. The kernel does not decode the signature.
 
-The public log lists every accepted step. On boot, and every 30 seconds after, the registrar reloads each `tx-id`. It stops serving when a line is not buried, the owner did not authorize the spend, the spend does not commit the logged name, or the in-block treasury sum is below the logged amount. `nns verify` applies that same check. A chain that is down does not by itself clear a log the last successful check accepted. Name order remains the registrar's until chain admission exists.
+The public log lists every accepted step. On boot, and every 30 seconds after, the registrar reloads each `tx-id`. It stops serving when a line is not buried, the owner did not authorize the spend, or the in-block treasury sum is below the logged amount. `nns verify` applies that same check. A chain that is down does not by itself clear a log the last successful check accepted. Name order remains the registrar's until chain admission exists.
 
 Chain admission does not exist. `GET /admission` says so. The registrar stays the source of truth for which registration came first.
 

@@ -116,6 +116,13 @@ pub fn committed_names(_details: &TransactionDetails) -> Vec<String> {
     Vec::new()
 }
 
+/// Public v2 details publish no committed name, so an empty list means the
+/// registration's own name stands. A list that is present must be exactly
+/// that one name.
+pub fn name_accepted(names: &[String], name: &str) -> bool {
+    names.is_empty() || name_committed(names, name)
+}
+
 pub fn name_committed(names: &[String], name: &str) -> bool {
     names.len() == 1 && names[0] == name
 }
@@ -202,7 +209,7 @@ pub fn verify_log(
             });
         }
         if !line.legacy {
-            if !name_committed(&spend.names, &line.name) {
+            if !name_accepted(&spend.names, &line.name) {
                 return Err(VerifyFault::NameNotCommitted {
                     index,
                     name: line.name.clone(),
@@ -290,6 +297,7 @@ mod tests {
             ..TransactionDetails::default()
         };
         assert!(committed_names(&details).is_empty());
+        assert!(name_accepted(&[], "ab.nock"));
         assert!(!name_committed(&[], "ab.nock"));
     }
 

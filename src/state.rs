@@ -231,7 +231,9 @@ impl AppState {
         })
     }
 
-    /// Finalize a reservation once a buried treasury spend commits the name.
+    /// Finalize a reservation once a buried treasury spend covers the fee.
+    /// The name is the one in this call. Public transaction details do not
+    /// carry a committed name.
     pub async fn verify(&self, address: &str, name: &str) -> Result<Registered, RegisterError> {
         self.unavailable()?;
         let address = address.trim();
@@ -346,7 +348,7 @@ impl AppState {
         if !buried(observed.tip, height, self.finality_depth) {
             return Err(RegisterError::Conflict("payment is not final"));
         }
-        if !fee::name_committed(&observed.spend.names, name) {
+        if !fee::name_accepted(&observed.spend.names, name) {
             return Err(RegisterError::Conflict(
                 "payment does not commit this name",
             ));

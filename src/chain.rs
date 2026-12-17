@@ -102,7 +102,7 @@ impl ChainView {
                 })?;
                 let mut found = Vec::new();
                 for spend in spends.values() {
-                    if crate::fee::name_committed(&spend.names, name)
+                    if crate::fee::name_accepted(&spend.names, name)
                         && crate::fee::paid_by(&spend.payers, owner)
                     {
                         found.push(Observed {
@@ -266,7 +266,7 @@ async fn scan_for_payment(
                     Err(ObserveError::NotFound) => continue,
                     Err(err) => return Err(err),
                 };
-                if crate::fee::name_committed(&observed.spend.names, name)
+                if crate::fee::name_accepted(&observed.spend.names, name)
                     && crate::fee::paid_by(&observed.spend.payers, owner)
                 {
                     found.push(observed);
