@@ -4,7 +4,7 @@
 
 Frozen inputs: [`spec/nns.md`](../spec/nns.md) and [`spec/vectors.json`](../spec/vectors.json).
 
-The executed transition is [`jock/kernel.jam`](../jock/kernel.jam), sealed by `jonk` from `sigilante/jock` commit `86d580c`. [`src/registry.rs`](../src/registry.rs) is the host around that jam. The vectors run it.
+The executed transition is the jam `make` seals from [`jock/kernel.jock`](../jock/kernel.jock). [`src/registry.rs`](../src/registry.rs) is the host around that jam. The vectors run it.
 
 Reviewed text:
 
@@ -24,4 +24,4 @@ The launch host, the 10-block wait, and the HTTP process sit outside this review
 
 ## Host checks after this note
 
-16 Dec 2026. The host hashes a `lock` jam when an output carries one, and it does not treat the treasury address as a note name. A spend registers a name only when that treasury output's note-data entry `name` is the UTF-8 name. Boot and a 30-second recheck run the public chain check, including the 10-block burial, and the process stops serving when a line fails. `nns verify` uses the same burial rule. The executed transition is [`jock/kernel.jam`](../jock/kernel.jam), sealed by `jonk` from `sigilante/jock` commit `86d580c`. The vectors run that jam. The Jock source test locks the empty-stem guard, the byte ranges, the length cap, and the reject order.
+16 Dec 2026. The host hashes a `lock` jam when an output carries one, and it does not treat the treasury address as a note name. A spend registers a name only when that treasury output's note-data entry `name` is the UTF-8 name. Boot and a 30-second recheck run the public chain check, including the 10-block burial, and the process stops serving when a line fails. `nns verify` uses the same burial rule. The executed transition is the jam `make` seals from [`jock/kernel.jock`](../jock/kernel.jock). The vectors run that jam. The Jock source test locks the empty-stem guard, the byte ranges, the length cap, and the reject order.

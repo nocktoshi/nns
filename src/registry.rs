@@ -1,4 +1,4 @@
-//! Host view of the jammed kernel in [`jock/kernel.jam`](../jock/kernel.jam).
+//! Host view of the jammed kernel `make` seals from [`jock/kernel.jock`](../jock/kernel.jock).
 //!
 //! Name checks, fees, and [`Registry::apply`] run that kernel. This module
 //! keeps the entry list the HTTP handlers read. [`spec/vectors.json`] locks

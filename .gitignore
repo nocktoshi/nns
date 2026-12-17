@@ -3,6 +3,8 @@ target/
 .nns-data/
 .DS_Store
 nns.jam
+jock/kernel.jam
+jock/jets.jam
 
 # Hoon libraries (managed by nockup)
 /hoon/packages/

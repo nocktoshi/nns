@@ -27,7 +27,7 @@ Run the install command again to update the image without deleting the log.
 To build and run it yourself:
 
 ```bash
-cargo build --release
+make build
 ./target/release/nns
 ```
 

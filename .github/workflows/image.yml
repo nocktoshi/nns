@@ -1,6 +1,7 @@
 # Build the registrar image and publish it for install.sh.
-# The image contains jock/kernel.jam. Cargo still compiles jock-nock from
-# the private sigilante/jock repo, so this job needs JOCK_READ_TOKEN.
+# The image build seals the kernel from the .jock sources. Cargo still
+# compiles jock-nock from the private sigilante/jock repo, so this job
+# needs JOCK_READ_TOKEN.
 name: Publish image
 
 on:

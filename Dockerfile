@@ -6,13 +6,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly-2026-04-03
 ENV PATH=/root/.cargo/bin:$PATH
 # Cargo fetches jock-nock from the private sigilante/jock repo when
-# building from source. The registrar runs the committed jock/kernel.jam.
-# The token is a BuildKit secret, not a layer:
+# building from source. make seals jock/kernel.jam from the .jock
+# sources and copies the compiler's jets. The token is a BuildKit
+# secret, not a layer:
 #   docker build --secret id=jock_token,env=GITHUB_TOKEN .
 WORKDIR /src
 COPY . .
 RUN --mount=type=secret,id=jock_token \
     git config --global url."https://x-access-token:$(cat /run/secrets/jock_token)@github.com/sigilante/".insteadOf "https://github.com/sigilante/" \
+    && git clone --depth 1 https://github.com/sigilante/jock.git /jock \
+    && cargo build --release --manifest-path /jock/crates/jonk/Cargo.toml -p jock-cli \
+    && JOCK=/jock JONK=/jock/crates/jonk/target/release/jonk make kernel \
     && cargo build --release
 
 FROM debian:bookworm-slim

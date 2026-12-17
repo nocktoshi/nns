@@ -1,6 +1,6 @@
 # Settlement decision
 
-This is the interface the registrar, the public fee check, and a future chain admission rule all share. The registrar executes [`jock/kernel.jam`](../jock/kernel.jam), sealed by `jonk` from `sigilante/jock` commit `86d580c` on the `%rc` channel. [`spec/vectors.json`](../spec/vectors.json) locks that jam.
+This is the interface the registrar, the public fee check, and a future chain admission rule all share. The registrar executes the jam `make` seals from [`jock/kernel.jock`](../jock/kernel.jock) with `jonk`. [`spec/vectors.json`](../spec/vectors.json) locks that transition.
 
 ## One registration
 

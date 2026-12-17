@@ -1,6 +1,6 @@
 compiler: https://github.com/sigilante/jock
-commit: 86d580cd26a81e703b1f198e5ec8abddd784a37c
 channel: rc
+kernel: make jock/kernel.jam
+jets: make jock/jets.jam
 command: jonk kernel jock/kernel.jock jock/kernel.jam --lib name=jock/name.jock --lib registry=jock/registry.jock
-kernel.jam: fb0531a56c0ab674df8f0688d9cc1c22282293ef09b900150e0b65b07bda2bfc
-jets.jam: b86533ce92b3db29a15aa2ba02bd49aff024a59459414f7bc004c14f5d5c6fe9
+jets fixture: crates/jonk/fixtures/jets.jam

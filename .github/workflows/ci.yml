@@ -59,5 +59,8 @@ jobs:
           workspaces: nns
           cache-on-failure: true
 
-      - name: Rust tests
-        run: cargo test
+      - name: Build jonk and test
+        run: |
+          git clone --depth 1 https://github.com/sigilante/jock.git "$RUNNER_TEMP/jock"
+          cargo build --release --manifest-path "$RUNNER_TEMP/jock/crates/jonk/Cargo.toml" -p jock-cli
+          make test JOCK="$RUNNER_TEMP/jock" JONK="$RUNNER_TEMP/jock/crates/jonk/target/release/jonk"

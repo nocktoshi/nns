@@ -1,8 +1,8 @@
 //! Boot and poke the jammed NockApp kernel in `jock/kernel.jam`.
 //!
-//! `jonk` from `sigilante/jock` `86d580c` sealed that jam. `jock-nock`
-//! runs it, with the compiler's hoon jets in `jock/jets.jam`. Chain
-//! lookups stay in Rust; they never enter this noun.
+//! `make` seals that jam with `jonk` from the `.jock` sources and copies
+//! the compiler's hoon jets to `jock/jets.jam`. Neither file is committed.
+//! `jock-nock` runs the kernel. Chain lookups stay in Rust.
 
 use std::any::Any;
 use std::collections::HashMap;

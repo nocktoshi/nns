@@ -2,7 +2,7 @@
 # Run the NNS registrar on a VPS.
 #   curl -fsSL https://raw.githubusercontent.com/nocktoshi/nns/main/install.sh | sudo sh
 #
-# This pulls the published image. That image already contains jock/kernel.jam.
+# This pulls the published image. The image build seals the kernel.
 # Building from source still needs JOCK_READ_TOKEN. The name log stays in /var/lib/nns.
 
 set -eu

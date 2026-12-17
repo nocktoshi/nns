@@ -2,7 +2,7 @@
 
 Registrar for `.nock` names. One operator runs it. A name is registered when that operator has seen a confirmed NOCK payment to the treasury and applied it through the registry transition. The accepted steps are an append-only log. Anyone can replay the log, and anyone can re-check each payment against a Nockchain node.
 
-The rules are [`spec/nns.md`](spec/nns.md). The settlement interface is [`docs/settlement.md`](docs/settlement.md). The transition is [`jock/registry.jock`](jock/registry.jock), sealed into [`jock/kernel.jam`](jock/kernel.jam) and executed by the registrar. [`spec/vectors.json`](spec/vectors.json) locks that jam.
+The rules are [`spec/nns.md`](spec/nns.md). The settlement interface is [`docs/settlement.md`](docs/settlement.md). The transition is [`jock/registry.jock`](jock/registry.jock). `make` seals it into `jock/kernel.jam` and executes that jam. [`spec/vectors.json`](spec/vectors.json) locks the transition.
 
 ## Host
 
@@ -33,11 +33,11 @@ server {
 ## Build and Run From Source
 
 ```bash
-cargo build --release
+make build
 ./target/release/nns
 ```
 
-The build takes `nockvm`, `nockapp-grpc`, `nockchain-types`, and `noun-serde` from `nockchain/nockchain` `master`, and `jock-nock` from `sigilante/jock` `master`. The registrar runs the checked-in [`jock/kernel.jam`](jock/kernel.jam). Rebuilding that jam from the `.jock` sources needs the private compiler. Installing the published image does not.
+`make build` seals [`jock/kernel.jock`](jock/kernel.jock) with `jonk` and copies the compiler's jet fixture to `jock/jets.jam`. Those jams are build products. `JOCK` is the `sigilante/jock` checkout (default `~/jock`) and `JONK` is the `jonk` binary. The registrar build takes `nockvm`, `nockapp-grpc`, `nockchain-types`, and `noun-serde` from `nockchain/nockchain` `master`, and `jock-nock` from `sigilante/jock` `master`. Installing the published image does not need the compiler.
 
 `nns.toml` sets `chain_endpoint` and `finality_depth` (default 10). `NNS_CHAIN_ENDPOINT` overrides the endpoint. With no endpoint the process still serves reads and refuses every registration.
 
@@ -104,6 +104,6 @@ Create a classic personal access token from the GitHub account that can read `si
 On [nocktoshi/nns](https://github.com/nocktoshi/nns), open **Settings → Secrets and variables → Actions → New repository secret**. Name it `JOCK_READ_TOKEN` and paste the token. The workflow rewrites only `github.com/sigilante/` URLs with that secret.
 
 ```bash
-cargo test
+make test
 make install   # release build, then copies nns to ~/.local/bin
 ```

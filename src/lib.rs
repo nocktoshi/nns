@@ -1,7 +1,7 @@
 //! NNS registrar.
 //!
-//! The registry transition is the jammed kernel in `jock/kernel.jam`,
-//! compiled from [`jock/registry.jock`](../jock/registry.jock). The HTTP
+//! The registry transition is the jam `make` seals into `jock/kernel.jam`
+//! from [`jock/registry.jock`](../jock/registry.jock). The HTTP
 //! process reads a Nockchain spend, pokes that kernel only when the
 //! treasury sum covers the fee, and appends the step to a public log.
 
