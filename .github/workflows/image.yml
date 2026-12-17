@@ -1,0 +1,51 @@
+# Build the registrar image and publish it for install.sh.
+# The image contains jock/kernel.jam. Cargo still compiles jock-nock from
+# the private sigilante/jock repo, so this job needs JOCK_READ_TOKEN.
+name: Publish image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/nocktoshi/nns
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:latest
+          secrets: |
+            jock_token=${{ secrets.JOCK_READ_TOKEN }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/nocktoshi/nns
+
+      - name: Make the package public
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --method PUT \
+            -H "Accept: application/vnd.github+json" \
+            /user/packages/container/nns/visibility \
+            -f visibility=public \
+            || echo "Could not change package visibility. Set the nns container package to public once in GitHub."

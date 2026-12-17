@@ -5,8 +5,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly-2026-04-03
 ENV PATH=/root/.cargo/bin:$PATH
-# Cargo fetches jock-nock from the private sigilante/jock repo. The token
-# is a BuildKit secret, not a layer:
+# Cargo fetches jock-nock from the private sigilante/jock repo when
+# building from source. The registrar runs the committed jock/kernel.jam.
+# The token is a BuildKit secret, not a layer:
 #   docker build --secret id=jock_token,env=GITHUB_TOKEN .
 WORKDIR /src
 COPY . .

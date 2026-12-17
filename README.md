@@ -4,14 +4,40 @@ Registrar for `.nock` names. One operator runs it. A name is registered when tha
 
 The rules are [`spec/nns.md`](spec/nns.md). The settlement interface is [`docs/settlement.md`](docs/settlement.md). The transition is [`jock/registry.jock`](jock/registry.jock), sealed into [`jock/kernel.jam`](jock/kernel.jam) and executed by the registrar. [`spec/vectors.json`](spec/vectors.json) locks that jam.
 
-## Run
+## Host
+
+One command on a VPS installs Docker if needed, pulls the published image, and leaves it running. The registry is stored in `/var/lib/nns` and survives restarts and updates.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nocktoshi/nns/main/install.sh | sudo sh
+```
+
+Then point a DNS A record at that machine and proxy public HTTP to the registrar. The container listens on `127.0.0.1:8088`. Check it with `curl http://127.0.0.1:8088/health`.
+
+```nginx
+server {
+    listen 80;
+    server_name api.nns.id;
+
+    location / {
+        proxy_pass http://127.0.0.1:8088;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+`NNS_PORT` changes the host port and `NNS_BIND` changes the address. `NNS_DATA` changes the log directory, and `NNS_CHAIN_ENDPOINT` changes the Nockchain node. `NNS_IMAGE` selects a different image than `ghcr.io/nocktoshi/nns:latest`. Run the command again to pull a newer image. The log is kept.
+
+## Build and Run From Source
 
 ```bash
 cargo build --release
 ./target/release/nns
 ```
 
-The build takes `nockvm`, `nockapp-grpc`, `nockchain-types`, and `noun-serde` from `nockchain/nockchain` `master`, and `jock-nock` from `sigilante/jock` `master`.
+The build takes `nockvm`, `nockapp-grpc`, `nockchain-types`, and `noun-serde` from `nockchain/nockchain` `master`, and `jock-nock` from `sigilante/jock` `master`. The registrar runs the checked-in [`jock/kernel.jam`](jock/kernel.jam). Rebuilding that jam from the `.jock` sources needs the private compiler. Installing the published image does not.
 
 `nns.toml` sets `chain_endpoint` and `finality_depth` (default 10). `NNS_CHAIN_ENDPOINT` overrides the endpoint. With no endpoint the process still serves reads and refuses every registration.
 

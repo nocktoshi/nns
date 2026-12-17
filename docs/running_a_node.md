@@ -1,5 +1,31 @@
 # Running the registrar
 
+On a VPS, one command installs Docker if needed and starts the published registrar image. That image already contains the kernel jam. The name log stays in `/var/lib/nns`.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nocktoshi/nns/main/install.sh | sudo sh
+```
+
+Point a DNS A record at the machine and proxy public HTTP to the registrar with nginx. The container listens on `127.0.0.1:8088`, leaving port 80 free. `curl http://127.0.0.1:8088/health` should return `{"status":"ok"}`.
+
+```nginx
+server {
+    listen 80;
+    server_name api.example.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:8088;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+Run the install command again to update the image without deleting the log.
+
+To build and run it yourself:
+
 ```bash
 cargo build --release
 ./target/release/nns
