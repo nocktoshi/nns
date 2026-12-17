@@ -75,6 +75,13 @@ fn confirm(name: &str, address: &str) -> Request<Body> {
     post_json("/verify", json!({"name": name, "address": address}))
 }
 
+fn confirm_tx(name: &str, address: &str, tx_hash: &str) -> Request<Body> {
+    post_json(
+        "/verify",
+        json!({"name": name, "address": address, "txHash": tx_hash}),
+    )
+}
+
 async fn finalize(router: axum::Router, name: &str, address: &str) -> (StatusCode, Value) {
     let (status, body) = call(router.clone(), reserve(name, address)).await;
     if status != StatusCode::OK {
@@ -454,6 +461,39 @@ async fn one_transaction_registers_one_name() {
     let (status, second) = finalize(router, "cd.nock", ALICE).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(second["error"], "payment reused");
+}
+
+#[tokio::test]
+async fn a_tx_id_reads_that_payment_and_ignores_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = app(
+        dir.path(),
+        ChainView::scripted(
+            100,
+            [
+                spend("tx-new", SHORT, Some(80), &[ALICE], "ab.nock"),
+                spend("tx-paid", SHORT, Some(50), &[ALICE], "ab.nock"),
+                spend("tx-stranger", SHORT, Some(90), &[BOB], "ab.nock"),
+            ],
+        ),
+    )
+    .await;
+
+    let (status, reserved) = call(router.clone(), reserve("ab.nock", ALICE)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reserved["status"], "pending");
+
+    let (status, stranger) = call(
+        router.clone(),
+        confirm_tx("ab.nock", ALICE, "tx-stranger"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stranger["error"], "payment is not from the owner");
+
+    let (status, body) = call(router.clone(), confirm_tx("ab.nock", ALICE, "tx-paid")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["registration"]["txHash"], "tx-paid");
 }
 
 #[tokio::test]

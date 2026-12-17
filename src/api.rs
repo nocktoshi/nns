@@ -348,6 +348,8 @@ async fn admission_status() -> Json<admission::Admission> {
 struct RegisterBody {
     address: Option<String>,
     name: Option<String>,
+    #[serde(rename = "txHash")]
+    tx_hash: Option<String>,
 }
 
 async fn register(
@@ -398,7 +400,9 @@ async fn verify(
             Json(json!({ "error": "No pending registration found" })),
         );
     };
-    match state.verify(&address, &name).await {
+    match state
+        .verify(&address, &name, body.tx_hash.as_deref())
+        .await {
         Ok(row) => (
             StatusCode::OK,
             Json(json!({

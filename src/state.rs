@@ -233,8 +233,14 @@ impl AppState {
 
     /// Finalize a reservation once a buried treasury spend covers the fee.
     /// The name is the one in this call. Public transaction details do not
-    /// carry a committed name.
-    pub async fn verify(&self, address: &str, name: &str) -> Result<Registered, RegisterError> {
+    /// carry a committed name. `tx_id` is the payment the wallet already
+    /// sent; with it, the registrar reads that transaction and does not scan.
+    pub async fn verify(
+        &self,
+        address: &str,
+        name: &str,
+        tx_id: Option<&str>,
+    ) -> Result<Registered, RegisterError> {
         self.unavailable()?;
         let address = address.trim();
         let name = name.trim();
@@ -254,6 +260,11 @@ impl AppState {
             return Err(RegisterError::Unavailable(
                 "chain endpoint is not configured".into(),
             ));
+        }
+        if let Some(tx_id) = tx_id.map(str::trim).filter(|id| !id.is_empty()) {
+            let registered = self.register(name, address, tx_id, now_ms()).await?;
+            self.drop_pending(name)?;
+            return Ok(registered);
         }
         let found = self
             .chain

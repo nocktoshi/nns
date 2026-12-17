@@ -81,8 +81,8 @@ impl ChainView {
         }
     }
 
-    /// Spends whose committed name and payer match. `/verify` has no tx id;
-    /// the registrar finds the fee from the address and the name.
+    /// Spends whose committed name and payer match. `/verify` passes the
+    /// wallet's transaction id when it has one and does not call this.
     /// `min_amount` is the fee in nicks. Newest block first, and the scan
     /// stops at the first spend that covers it.
     pub async fn candidates(
@@ -217,7 +217,9 @@ pub async fn verify_file(
 }
 
 const SCAN_PAGE: u32 = 25;
-const SCAN_TX_CAP: usize = 400;
+/// A verify with no transaction id still has to walk recent transactions.
+/// Keep the walk short so one request cannot trip the public node's limit.
+const SCAN_TX_CAP: usize = 8;
 
 fn is_rate_limited(err: &tonic::Status) -> bool {
     let message = err.message().to_ascii_lowercase();
