@@ -14,8 +14,8 @@ use nockapp_grpc::pb::public::v2::{TransactionDetails, TransactionOutput};
 use crate::log::LogLine;
 use crate::registry::{Payment, Registry, Reject};
 
-/// Lock-root spelling of [`TREASURY`]. v1 public details publish this as the
-/// output note name.
+/// Lock-root spelling of [`TREASURY`]. A payment from another wallet publishes
+/// this as the output note name.
 pub const TREASURY_LOCK_ROOT: &str =
     "A3LoWjxurwiyzhkv8sgDv2MVu9PwgWHmqoncXw9GEQ5M3qx46svvadE";
 
@@ -83,13 +83,16 @@ impl std::fmt::Display for VerifyFault {
     }
 }
 
-/// A treasury output is one whose note name is [`TREASURY_LOCK_ROOT`].
+/// A treasury output is one whose note name is the treasury lock.
 ///
-/// Public v2 details publish a v1 output's lock root as `note_name_b58`.
-/// The treasury address is not that name. `lock_summary` is only a short
-/// label, so it is not the check.
+/// A payment from another wallet publishes [`TREASURY_LOCK_ROOT`]. When the
+/// treasury address pays itself, the output is change and its published name
+/// is that note's first name. The treasury address string is neither name.
+/// `lock_summary` is only a short label, so it is not the check.
 pub fn output_pays_treasury(out: &TransactionOutput) -> bool {
-    out.note_name_b58.trim() == TREASURY_LOCK_ROOT
+    let name = out.note_name_b58.trim();
+    name == TREASURY_LOCK_ROOT
+        || note_first_name(crate::registry::TREASURY).is_some_and(|first| first == name)
 }
 
 pub fn output_amount_nicks(out: &TransactionOutput) -> Option<u64> {
@@ -400,6 +403,18 @@ mod tests {
         assert!(paid_by(&[note.into()], note));
         assert!(!paid_by(&[note.into()], other));
         assert!(!paid_by(&["mallory".into()], address));
+    }
+
+    #[test]
+    fn a_v1_output_named_by_its_first_name_pays_the_treasury() {
+        let first = "9vXqzHoeNn6RvZVrrs2SJuCAMmaWYcAn6YoF7ch7ALEt3KbCjtLuoC4";
+        let details = TransactionDetails {
+            outputs: vec![output(first, 33_885_635)],
+            ..TransactionDetails::default()
+        };
+        assert_eq!(sum_treasury_outputs(&details), 33_885_635);
+        assert!(output_pays_treasury(&output(TREASURY_LOCK_ROOT, 1)));
+        assert!(!output_pays_treasury(&output(TREASURY, 1)));
     }
 
     #[test]
