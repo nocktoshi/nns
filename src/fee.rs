@@ -133,8 +133,8 @@ pub fn buried(tip: u64, height: u64, depth: u64) -> bool {
 
 /// Who authorized a spend, in the form the registrar compares to `owner`.
 ///
-/// Public v2 inputs publish the base58 name of the spent note, not the
-/// Schnorr pubkey. The owner must be one of those names.
+/// Public v2 inputs publish the spent note's first name, not the wallet
+/// address. A registration address is that single-PKH wallet address.
 pub fn payers_of(details: &TransactionDetails) -> Vec<String> {
     distinct_labels(
         details
@@ -146,7 +146,25 @@ pub fn payers_of(details: &TransactionDetails) -> Vec<String> {
 
 pub fn paid_by(payers: &[String], owner: &str) -> bool {
     let owner = owner.trim();
-    !owner.is_empty() && payers.iter().any(|payer| payer.trim() == owner)
+    if owner.is_empty() {
+        return false;
+    }
+    if payers.iter().any(|payer| payer.trim() == owner) {
+        return true;
+    }
+    let Some(first) = note_first_name(owner) else {
+        return false;
+    };
+    payers.iter().any(|payer| payer.trim() == first)
+}
+
+/// The v1 note first-name the public node publishes for a single-PKH address.
+fn note_first_name(address: &str) -> Option<String> {
+    let hash = nockchain_types::tx_engine::v1::Hash::from_base58(address).ok()?;
+    let first = nockchain_types::tx_engine::v1::SpendCondition::simple_pkh(hash)
+        .first_name()
+        .ok()?;
+    Some(first.to_base58())
 }
 
 fn distinct_labels<'a>(labels: impl Iterator<Item = &'a str>) -> Vec<String> {
@@ -371,6 +389,17 @@ mod tests {
         assert_eq!(payers, vec!["alice-note".to_string()]);
         assert!(paid_by(&payers, " alice-note "));
         assert!(!paid_by(&payers, "mallory"));
+    }
+
+    #[test]
+    fn a_wallet_address_matches_the_note_it_spent() {
+        let address = "8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5";
+        let note = "9vXqzHoeNn6RvZVrrs2SJuCAMmaWYcAn6YoF7ch7ALEt3KbCjtLuoC4";
+        let other = "3zxKWhhd8HY9pT2ZCZNUSEz2XWwSk15P2sD3atnnnxRtHa2Ta1H4jRy";
+        assert!(paid_by(&[note.into()], address));
+        assert!(paid_by(&[note.into()], note));
+        assert!(!paid_by(&[note.into()], other));
+        assert!(!paid_by(&["mallory".into()], address));
     }
 
     #[test]
