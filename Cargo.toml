@@ -14,7 +14,11 @@ path = "src/lib.rs"
 [dependencies]
 nockapp-grpc = { git = "https://github.com/nockchain/nockchain.git", branch = "master" }
 nockchain-types = { git = "https://github.com/nockchain/nockchain.git", branch = "master" }
+nockchain-math = { git = "https://github.com/nockchain/nockchain.git", branch = "master" }
 nockvm = { git = "https://github.com/nockchain/nockchain.git", branch = "master" }
+ibig = { git = "https://github.com/nockchain/nockchain.git", branch = "master" }
+hex = "0.4"
+bs58 = "0.5"
 # The sealed kernel is jetless under nockvm. jock-nock, from the current
 # sigilante/jock compiler, jets the same hoon arms.
 jock-nock = { git = "https://github.com/sigilante/jock.git", branch = "master" }

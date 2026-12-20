@@ -1,5 +1,6 @@
-// NockApp kernel. `apply` in registry.jock is the transition a proof
-// covers. This file only threads that function through load, peek, and poke.
+// NockApp kernel. `apply` in registry.jock is the paid transition a proof
+// covers. `gift` and `retarget` are the other writes. This file only
+// threads those functions through load, peek, and poke.
 
 import name;
 import registry;
@@ -21,6 +22,24 @@ struct Request {
   tx-id: String,
   amount: @,
   treasury: String,
+};
+
+struct Gift {
+  authorizer: String,
+  name: String,
+  recipient: String,
+};
+
+struct Retarget {
+  authorizer: String,
+  name: String,
+  address: String,
+};
+
+enum Op {
+  apply(Request),
+  gift(Gift),
+  retarget(Retarget),
 };
 
 struct KS {
@@ -49,11 +68,44 @@ class Nns(KS) impl Kernel<Effect> {
   };
 
   poke(self: Nns, e: *) -> (List<Effect>, Nns) {
+    let reg = registry.Reg(entries: self.entries, spent: self.spent);
     match e {
+      as? Op => {
+        let op = e as! Op;
+        match op {
+          .apply(r) => {
+            let pay = registry.Payment(tx-id: r.tx-id, amount: r.amount, treasury: r.treasury);
+            match registry.apply(reg, r.name, r.owner, pay) {
+              .ok(next) => (
+                [Effect.registered(registry.root(next))],
+                Nns(entries: next.entries, spent: next.spent),
+              ),
+              .err(why) => ([Effect.rejected(why)], self),
+            }
+          },
+          .gift(g) => {
+            match registry.gift(reg, g.authorizer, g.name, g.recipient) {
+              .ok(next) => (
+                [Effect.registered(registry.root(next))],
+                Nns(entries: next.entries, spent: next.spent),
+              ),
+              .err(why) => ([Effect.rejected(why)], self),
+            }
+          },
+          .retarget(t) => {
+            match registry.retarget(reg, t.authorizer, t.name, t.address) {
+              .ok(next) => (
+                [Effect.registered(registry.root(next))],
+                Nns(entries: next.entries, spent: next.spent),
+              ),
+              .err(why) => ([Effect.rejected(why)], self),
+            }
+          },
+        }
+      },
       as? Request => {
         let r = e as! Request;
         let pay = registry.Payment(tx-id: r.tx-id, amount: r.amount, treasury: r.treasury);
-        let reg = registry.Reg(entries: self.entries, spent: self.spent);
         match registry.apply(reg, r.name, r.owner, pay) {
           .ok(next) => (
             [Effect.registered(registry.root(next))],

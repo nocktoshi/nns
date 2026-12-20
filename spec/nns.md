@@ -6,7 +6,7 @@ The rules an auditor checks. Vectors in [vectors.json](vectors.json) are the cas
 
 Genesis is empty: no names, no consumed payments, root `14695981039346656037`.
 
-An entry is `(name, owner, tx-id)`. The registry also stores the set of consumed `tx-id`s. One payment buys one name.
+An entry is `(name, owner, tx-id, address)`. `owner` controls the name. `address` is what the name resolves to. A registration or a gift sets `address` to the owner. The registry also stores the set of consumed `tx-id`s. One payment buys one name.
 
 ## Name
 
@@ -32,9 +32,17 @@ A `tx-id` already consumed is `payment-reused`. A name already present is `name-
 
 Checks run in that order: name, treasury, amount, payment id, name taken.
 
+## Gift
+
+`gift` takes an authorizing address, a name, and a recipient. The authorizing address must be `8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5`. Any other address is `not-treasury`. A bad name is `bad-name`. A name already present is `name-taken`. Otherwise the recipient is recorded as both owner and address. A gift does not consume a payment id. The host checks a treasury signature over the nonce, name, and recipient before it pokes the kernel.
+
+## Retarget
+
+`retarget` takes an authorizing address, a name, and a new resolution address. A missing name is `missing-name`. The authorizing address must be the current owner, or the call is `not-owner`. On success only `address` changes. Ownership stays with the original owner.
+
 ## Root
 
-FNV-1a, low 64 bits. Offset basis `14695981039346656037`. Prime `1099511628211`. For each entry in append order, fold the UTF-8 bytes of `name`, the byte `0xff`, `owner`, `0xff`, `tx-id`, `0xff`. Each byte updates the hash as `(hash xor byte) * prime`, then keep the low 64 bits.
+FNV-1a, low 64 bits. Offset basis `14695981039346656037`. Prime `1099511628211`. For each entry in append order, fold the UTF-8 bytes of `name`, the byte `0xff`, `owner`, `0xff`, `tx-id`, `0xff`, `address`, `0xff`. Each byte updates the hash as `(hash xor byte) * prime`, then keep the low 64 bits.
 
 ## Who is trusted
 

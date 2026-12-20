@@ -95,6 +95,9 @@ fn import_rows(rows: &[Row], out: &Path) -> Result<Report, String> {
                 child_root: next.root_str(),
                 registered_at: row.timestamp,
                 legacy: true,
+                kind: "register".into(),
+                address: address.to_string(),
+                ..LogLine::default()
             },
         )
         .map_err(|err| err.to_string())?;

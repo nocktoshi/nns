@@ -26,6 +26,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if args.first().map(String::as_str) == Some("migrate-log") {
+        let log_path = args
+            .get(1)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let data_dir =
+                    PathBuf::from(std::env::var("NNS_DATA_DIR").unwrap_or_else(|_| ".".into()));
+                log::default_path(&data_dir)
+            });
+        let count = log::migrate(&log_path).map_err(|err| err.to_string())?;
+        println!("migrated {count} log lines");
+        println!("  log: {}", log_path.display());
+        return Ok(());
+    }
+
     if args.first().map(String::as_str) == Some("verify") {
         let log_path = args
             .get(1)

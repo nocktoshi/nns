@@ -56,7 +56,10 @@ pub fn load_config() -> Config {
 /// `--version` and `--help` exit before the registrar boots.
 pub fn handle_early_cli() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), Some("verify" | "import")) {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("verify" | "import" | "migrate-log")
+    ) {
         return false;
     }
     let mut show_help = false;
@@ -79,6 +82,7 @@ Usage:
   nns                         Run the registrar
   nns import [log]            Copy api.nocknames.com/verified into a log
   nns verify <log> <endpoint> Re-check every log tx id against a Nockchain node
+  nns migrate-log [log]       Rewrite roots after the address hash change
   nns --version, -V           Print version and exit
   nns --help, -h              Print this help and exit
 
@@ -105,4 +109,8 @@ pub mod import;
 pub mod log;
 pub mod pending;
 pub mod registry;
+pub mod sign;
 pub mod state;
+
+#[cfg(test)]
+mod gift_flow;

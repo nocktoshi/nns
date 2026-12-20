@@ -5004,9 +5004,13 @@ name = "nns"
 version = "0.1.2"
 dependencies = [
  "axum 0.7.9",
+ "bs58",
+ "hex",
+ "ibig",
  "jock-nock",
  "nockapp-grpc",
  "nockasm",
+ "nockchain-math",
  "nockchain-types",
  "nockvm",
  "noun-serde",

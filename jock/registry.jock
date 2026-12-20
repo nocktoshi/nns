@@ -3,6 +3,11 @@
 // spellings of the same payee before this function sees the payment.
 // The host also refuses the call unless `owner` authorized the spend.
 // This function compares the payment atoms. It does not decode a signature.
+//
+// `owner` controls the name. `address` is what the name resolves to.
+// A registration or a gift sets both to the same wallet. `retarget`
+// changes only `address`, and only when the caller is the current owner.
+// A gift is accepted only when `authorizer` is the treasury atom.
 
 import name;
 
@@ -16,6 +21,7 @@ struct Entry {
   name: String,
   owner: String,
   tx-id: String,
+  address: String,
 };
 
 struct Reg {
@@ -29,6 +35,9 @@ enum Reject {
   underpaid,
   payment-reused,
   name-taken,
+  not-treasury,
+  not-owner,
+  missing-name,
 };
 
 enum Outcome {
@@ -68,6 +77,19 @@ func append-id(xs: List<String>, tx: String) -> List<String> {
   }
 };
 
+func set-address(entries: List<Entry>, nm: String, addr: String) -> List<Entry> {
+  match entries {
+    (h, t) => {
+      if h.name === nm {
+        (Entry(name: h.name, owner: h.owner, tx-id: h.tx-id, address: addr), t)
+      } else {
+        (h, set-address(t, nm, addr))
+      }
+    },
+    _ => ~,
+  }
+};
+
 func fnv-byte(h: @, b: @) -> @ {
   hoon.end(64, hoon.mul(hoon.mix(h, b), 1099511628211))
 };
@@ -82,7 +104,8 @@ func fnv-bytes(h: @, bs: List<Byte>) -> @ {
 func fnv-entry(h: @, e: Entry) -> @ {
   let h1 = fnv-byte(fnv-bytes(h, e.name.bytes()), 255);
   let h2 = fnv-byte(fnv-bytes(h1, e.owner.bytes()), 255);
-  fnv-byte(fnv-bytes(h2, e.tx-id.bytes()), 255)
+  let h3 = fnv-byte(fnv-bytes(h2, e.tx-id.bytes()), 255);
+  fnv-byte(fnv-bytes(h3, e.address.bytes()), 255)
 };
 
 func fnv-entries(h: @, entries: List<Entry>) -> @ {
@@ -119,7 +142,7 @@ func apply(reg: Reg, nm: String, owner: String, pay: Payment) -> Outcome {
           if name-has(reg.entries, nm) {
             Outcome.err(Reject.name-taken)
           } else {
-            let entry = Entry(name: nm, owner: owner, tx-id: pay.tx-id);
+            let entry = Entry(name: nm, owner: owner, tx-id: pay.tx-id, address: owner);
             Outcome.ok(Reg(
               entries: append-entry(reg.entries, entry),
               spent: append-id(reg.spent, pay.tx-id),
@@ -128,6 +151,42 @@ func apply(reg: Reg, nm: String, owner: String, pay: Payment) -> Outcome {
         }
       }
     }
+  }
+};
+
+func gift(reg: Reg, authorizer: String, nm: String, recipient: String) -> Outcome {
+  if not (authorizer === treasury()) {
+    Outcome.err(Reject.not-treasury)
+  } else {
+    if not name.valid-name(nm) {
+      Outcome.err(Reject.bad-name)
+    } else {
+      if name-has(reg.entries, nm) {
+        Outcome.err(Reject.name-taken)
+      } else {
+        let entry = Entry(name: nm, owner: recipient, tx-id: "", address: recipient);
+        Outcome.ok(Reg(
+          entries: append-entry(reg.entries, entry),
+          spent: reg.spent,
+        ))
+      }
+    }
+  }
+};
+
+func retarget(reg: Reg, authorizer: String, nm: String, new-address: String) -> Outcome {
+  match lookup(reg, nm) {
+    ~ => Outcome.err(Reject.missing-name),
+    (~, e) => {
+      if not (e.owner === authorizer) {
+        Outcome.err(Reject.not-owner)
+      } else {
+        Outcome.ok(Reg(
+          entries: set-address(reg.entries, nm, new-address),
+          spent: reg.spent,
+        ))
+      }
+    },
   }
 };
 

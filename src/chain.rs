@@ -178,7 +178,7 @@ impl ChainView {
         let mut spends = HashMap::new();
         let mut tip = None;
         for line in lines {
-            if line.chain_exempt() || spends.contains_key(&line.tx_id) {
+            if !line.needs_chain() || spends.contains_key(&line.tx_id) {
                 continue;
             }
             match self.observe(&line.tx_id).await {

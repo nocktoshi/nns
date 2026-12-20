@@ -174,14 +174,14 @@ async fn a_buried_payment_registers_and_a_forged_amount_fails_the_verifier() {
     assert_eq!(body["registration"]["address"], ALICE);
     let (status, body) = call(router.clone(), get("/status")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["root"], "10213580505424248377");
+    assert_eq!(body["root"], "14352700382934114736");
 
     let (status, body) = finalize(router.clone(), "abcde.nock", BOB).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["registration"]["txHash"], "tx2");
     let (status, body) = call(router.clone(), get("/status")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["root"], "7992703001843000324");
+    assert_eq!(body["root"], "5488343046050396076");
 
     let (status, stolen) = finalize(router.clone(), "abcd.nock", CAROL).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -219,7 +219,7 @@ async fn a_buried_payment_registers_and_a_forged_amount_fails_the_verifier() {
         .unwrap();
     let entry = rebooted.lookup("abcde.nock").unwrap().unwrap();
     assert_eq!(entry.owner, BOB);
-    assert_eq!(rebooted.root().unwrap(), "7992703001843000324");
+    assert_eq!(rebooted.root().unwrap(), "5488343046050396076");
 
     let published = rebooted.lines().unwrap();
     let mut observed = HashMap::new();
@@ -232,7 +232,7 @@ async fn a_buried_payment_registers_and_a_forged_amount_fails_the_verifier() {
         spend("tx2", MID, Some(50), &[BOB], "abcde.nock"),
     );
     let checked = fee::verify_log(&published, &observed, 100, fee::FINALITY_DEPTH).unwrap();
-    assert_eq!(checked.root_str(), "7992703001843000324");
+    assert_eq!(checked.root_str(), "5488343046050396076");
 
     observed.insert("tx1".into(), spend("tx1", 0, Some(50), &[ALICE], "ab.nock"));
     let fault = fee::verify_log(&published, &observed, 100, fee::FINALITY_DEPTH).unwrap_err();
@@ -508,4 +508,30 @@ async fn a_corrupt_log_refuses_to_boot() {
         }
         Ok(_) => panic!("a corrupt log must not boot"),
     }
+}
+
+#[tokio::test]
+async fn an_old_log_refuses_to_boot_until_migrate_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = log::default_path(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        "{\"parent_root\":\"14695981039346656037\",\"name\":\"ab.nock\",\"owner\":\"aaaa11111111111111111111111111111111111111111111111111\",\"tx_id\":\"legacy:ab.nock\",\"amount\":327680000,\"treasury\":\"8s29XUK8Do7QWt2MHfPdd1gDSta6db4c3bQrxP1YdJNfXpL3WPzTT5\",\"child_root\":\"4988141286923142043\",\"legacy\":true}\n",
+    )
+    .unwrap();
+    match AppState::boot(path.clone(), ChainView::closed(), fee::FINALITY_DEPTH).await {
+        Err(err) => {
+            let text = err.to_string();
+            assert!(text.contains("migrate-log"), "{text}");
+        }
+        Ok(_) => panic!("an old root must not boot"),
+    }
+    log::migrate(&path).unwrap();
+    let booted = AppState::boot(path, ChainView::closed(), fee::FINALITY_DEPTH)
+        .await
+        .unwrap();
+    let entry = booted.lookup("ab.nock").unwrap().unwrap();
+    assert_eq!(entry.owner, ALICE);
+    assert_eq!(entry.address, ALICE);
 }

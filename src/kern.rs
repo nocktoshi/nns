@@ -62,6 +62,25 @@ pub fn apply(
     with(move |machine| machine.apply(id, &name, &owner, &tx_id, amount, &treasury))
 }
 
+pub fn gift(id: u64, authorizer: &str, name: &str, recipient: &str) -> Result<(u64, u64), String> {
+    let authorizer = authorizer.to_string();
+    let name = name.to_string();
+    let recipient = recipient.to_string();
+    with(move |machine| machine.gift(id, &authorizer, &name, &recipient))
+}
+
+pub fn retarget(
+    id: u64,
+    authorizer: &str,
+    name: &str,
+    address: &str,
+) -> Result<(u64, u64), String> {
+    let authorizer = authorizer.to_string();
+    let name = name.to_string();
+    let address = address.to_string();
+    with(move |machine| machine.retarget(id, &authorizer, &name, &address))
+}
+
 type Job = Box<dyn FnOnce(&mut Machine) -> Box<dyn Any + Send> + Send>;
 
 fn with<T: Send + 'static>(f: impl FnOnce(&mut Machine) -> T + Send + 'static) -> T {
@@ -204,6 +223,48 @@ impl Machine {
             cord(treasury),
         ])
         .expect("request");
+        self.poke_sample(noun, sample)
+    }
+
+    fn gift(
+        &mut self,
+        id: u64,
+        authorizer: &str,
+        name: &str,
+        recipient: &str,
+    ) -> Result<(u64, u64), String> {
+        let noun = self
+            .slots
+            .get(&id)
+            .unwrap_or_else(|| panic!("jock kernel {id} is not live"))
+            .noun
+            .clone();
+        let payload = Noun::autocons(vec![cord(authorizer), cord(name), cord(recipient)])
+            .expect("gift");
+        let sample = Noun::cell(cord("gift"), payload);
+        self.poke_sample(noun, sample)
+    }
+
+    fn retarget(
+        &mut self,
+        id: u64,
+        authorizer: &str,
+        name: &str,
+        address: &str,
+    ) -> Result<(u64, u64), String> {
+        let noun = self
+            .slots
+            .get(&id)
+            .unwrap_or_else(|| panic!("jock kernel {id} is not live"))
+            .noun
+            .clone();
+        let payload =
+            Noun::autocons(vec![cord(authorizer), cord(name), cord(address)]).expect("retarget");
+        let sample = Noun::cell(cord("retarget"), payload);
+        self.poke_sample(noun, sample)
+    }
+
+    fn poke_sample(&mut self, noun: Noun, sample: Noun) -> Result<(u64, u64), String> {
         let product = self.poke_axis(&noun, 23, sample);
         let (effects, next) = product
             .as_cell()

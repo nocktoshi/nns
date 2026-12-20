@@ -12,6 +12,7 @@ use crate::fee::{self, buried};
 use crate::log::{self, LogLine, ReplayError};
 use crate::pending::{self, Pending};
 use crate::registry::{self, Entry, Payment, Reject, TREASURY};
+use crate::sign::{self, Signature};
 
 #[derive(Debug)]
 pub enum BootError {
@@ -409,6 +410,9 @@ impl AppState {
             child_root: next.root_str(),
             registered_at,
             legacy: false,
+            kind: "register".into(),
+            address: owner.to_string(),
+            ..LogLine::default()
         };
         log::append(&inner.log_path, &line)
             .map_err(|err| RegisterError::Store(err.to_string()))?;
@@ -432,6 +436,173 @@ impl AppState {
         pending::save(&inner.pending_path, &inner.pending)
             .map_err(|err| RegisterError::Store(err.to_string()))
     }
+
+    pub fn entries(&self) -> Result<Vec<Entry>, RegisterError> {
+        self.unavailable()?;
+        Ok(self.lock()?.registry.entries.clone())
+    }
+
+    /// Gift `name` to `recipient`. The public key must hash to the treasury,
+    /// and the signature must cover the nonce, name, and recipient.
+    pub fn gift(
+        &self,
+        name: &str,
+        recipient: &str,
+        public_key: &str,
+        signature: &Signature,
+        nonce: &str,
+    ) -> Result<Entry, RegisterError> {
+        self.unavailable()?;
+        let name = name.trim();
+        let recipient = recipient.trim();
+        let nonce = nonce.trim();
+        if registry::stem(name).is_none() {
+            return Err(RegisterError::BadRequest(
+                "Name must be alphanumeric lowercase and end with .nock",
+            ));
+        }
+        if !valid_address(recipient) {
+            return Err(RegisterError::BadRequest("Invalid blockchain address"));
+        }
+        if nonce.is_empty() {
+            return Err(RegisterError::BadRequest("nonce is empty"));
+        }
+        let message = sign::payload("gift", nonce, name, recipient);
+        if let Err(err) = sign::verify(public_key, signature, &message, TREASURY) {
+            return Err(RegisterError::BadRequest(match err {
+                sign::SignError::BadAddress => "public key is not the treasury",
+                _ => "signature is not valid",
+            }));
+        }
+
+        let mut inner = self.lock()?;
+        if let Some(reason) = inner.halt.clone() {
+            return Err(RegisterError::Unavailable(reason));
+        }
+        if nonce_used(&inner.lines, nonce) {
+            return Err(RegisterError::Conflict("nonce reused"));
+        }
+        let parent = inner.registry.root_str();
+        let next = match inner.registry.gift(TREASURY, name, recipient) {
+            Ok(next) => next,
+            Err(Reject::NameTaken) => return Err(RegisterError::Conflict("name taken")),
+            Err(Reject::NotTreasury) => {
+                return Err(RegisterError::BadRequest("public key is not the treasury"));
+            }
+            Err(other) => return Err(RegisterError::Store(other.as_str().into())),
+        };
+        let registered_at = now_ms();
+        let line = LogLine {
+            parent_root: parent,
+            name: name.to_string(),
+            owner: recipient.to_string(),
+            amount: 0,
+            treasury: TREASURY.to_string(),
+            child_root: next.root_str(),
+            registered_at,
+            kind: "gift".into(),
+            address: recipient.to_string(),
+            public_key: public_key.trim().to_string(),
+            signature: Some(signature.clone()),
+            nonce: nonce.to_string(),
+            ..LogLine::default()
+        };
+        log::append(&inner.log_path, &line)
+            .map_err(|err| RegisterError::Store(err.to_string()))?;
+        inner.pending.retain(|row| row.name != name);
+        pending::save(&inner.pending_path, &inner.pending)
+            .map_err(|err| RegisterError::Store(err.to_string()))?;
+        let entry = next.lookup(name).cloned().expect("gifted name");
+        inner.registry = next;
+        inner.lines.push(line);
+        Ok(entry)
+    }
+
+    /// Point `name` at `address`. The public key must hash to the current owner.
+    pub fn set_address(
+        &self,
+        name: &str,
+        address: &str,
+        owner: &str,
+        public_key: &str,
+        signature: &Signature,
+        nonce: &str,
+    ) -> Result<Entry, RegisterError> {
+        self.unavailable()?;
+        let name = name.trim();
+        let address = address.trim();
+        let owner = owner.trim();
+        let nonce = nonce.trim();
+        if registry::stem(name).is_none() {
+            return Err(RegisterError::BadRequest(
+                "Name must be alphanumeric lowercase and end with .nock",
+            ));
+        }
+        if !valid_address(address) {
+            return Err(RegisterError::BadRequest("Invalid blockchain address"));
+        }
+        if nonce.is_empty() {
+            return Err(RegisterError::BadRequest("nonce is empty"));
+        }
+        let current = {
+            let inner = self.lock()?;
+            inner
+                .registry
+                .lookup(name)
+                .cloned()
+                .ok_or(RegisterError::BadRequest("Name not registered"))?
+        };
+        if current.owner != owner {
+            return Err(RegisterError::Conflict("caller is not the owner"));
+        }
+        let message = sign::payload("set-address", nonce, name, address);
+        if let Err(err) = sign::verify(public_key, signature, &message, owner) {
+            return Err(RegisterError::BadRequest(match err {
+                sign::SignError::BadAddress => "public key is not the owner",
+                _ => "signature is not valid",
+            }));
+        }
+
+        let mut inner = self.lock()?;
+        if let Some(reason) = inner.halt.clone() {
+            return Err(RegisterError::Unavailable(reason));
+        }
+        if nonce_used(&inner.lines, nonce) {
+            return Err(RegisterError::Conflict("nonce reused"));
+        }
+        let parent = inner.registry.root_str();
+        let next = match inner.registry.retarget(owner, name, address) {
+            Ok(next) => next,
+            Err(Reject::NotOwner) => return Err(RegisterError::Conflict("caller is not the owner")),
+            Err(Reject::MissingName) => return Err(RegisterError::BadRequest("Name not registered")),
+            Err(other) => return Err(RegisterError::Store(other.as_str().into())),
+        };
+        let line = LogLine {
+            parent_root: parent,
+            name: name.to_string(),
+            owner: owner.to_string(),
+            amount: 0,
+            treasury: TREASURY.to_string(),
+            child_root: next.root_str(),
+            registered_at: now_ms(),
+            kind: "retarget".into(),
+            address: address.to_string(),
+            public_key: public_key.trim().to_string(),
+            signature: Some(signature.clone()),
+            nonce: nonce.to_string(),
+            ..LogLine::default()
+        };
+        log::append(&inner.log_path, &line)
+            .map_err(|err| RegisterError::Store(err.to_string()))?;
+        let entry = next.lookup(name).cloned().expect("retargeted name");
+        inner.registry = next;
+        inner.lines.push(line);
+        Ok(entry)
+    }
+}
+
+fn nonce_used(lines: &[LogLine], nonce: &str) -> bool {
+    lines.iter().any(|line| line.nonce == nonce)
 }
 
 fn now_ms() -> u64 {

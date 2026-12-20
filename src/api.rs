@@ -27,6 +27,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/admission", get(admission_status))
         .route("/register", post(register))
         .route("/verify", post(verify))
+        .route("/gift", post(gift))
+        .route("/set-address", post(set_address))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -117,7 +119,10 @@ fn resolve_name(state: &AppState, name: &str) -> (StatusCode, Json<Value>) {
         );
     }
     match state.lookup(name) {
-        Ok(Some(entry)) => (StatusCode::OK, Json(json!({ "address": entry.owner }))),
+        Ok(Some(entry)) => (
+            StatusCode::OK,
+            Json(json!({ "address": entry.address, "owner": entry.owner })),
+        ),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Name not registered" })),
@@ -138,11 +143,11 @@ fn resolve_address(state: &AppState, address: &str) -> (StatusCode, Json<Value>)
 }
 
 fn oldest_name(state: &AppState, address: &str) -> Result<Option<String>, RegisterError> {
-    let lines = state.lines()?;
-    Ok(lines
+    let entries = state.entries()?;
+    Ok(entries
         .into_iter()
-        .find(|line| line.owner == address)
-        .map(|line| line.name))
+        .find(|entry| entry.address == address)
+        .map(|entry| entry.name))
 }
 
 async fn search(
@@ -170,17 +175,27 @@ fn search_name(state: &AppState, raw: &str) -> (StatusCode, Json<Value>) {
         Ok(lines) => lines,
         Err(err) => return error_response(err),
     };
-    if let Some(line) = lines.iter().find(|line| line.name == name) {
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "name": name,
-                "price": price,
-                "status": "registered",
-                "owner": line.owner,
-                "registeredAt": line.registered_at,
-            })),
-        );
+    match state.lookup(&name) {
+        Ok(Some(entry)) => {
+            let registered_at = lines
+                .iter()
+                .find(|line| line.name == name && line.kind_name() != "retarget")
+                .map(|line| line.registered_at)
+                .unwrap_or(0);
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "name": name,
+                    "price": price,
+                    "status": "registered",
+                    "owner": entry.owner,
+                    "address": entry.address,
+                    "registeredAt": registered_at,
+                })),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => return error_response(err),
     }
     let pending = match state.pending_rows() {
         Ok(rows) => rows,
@@ -219,11 +234,26 @@ fn search_address(state: &AppState, address: &str) -> (StatusCode, Json<Value>) 
         Ok(rows) => rows,
         Err(err) => return error_response(err),
     };
-    let mut verified: Vec<_> = lines
+    let entries = match state.entries() {
+        Ok(entries) => entries,
+        Err(err) => return error_response(err),
+    };
+    let mut verified: Vec<_> = entries
         .into_iter()
-        .filter(|line| line.owner == address)
+        .filter(|entry| entry.owner == address)
+        .map(|entry| {
+            let line = lines.iter().find(|line| {
+                line.name == entry.name && line.kind_name() != "retarget"
+            });
+            verified_entry_json(&entry, line)
+        })
         .collect();
-    verified.sort_by(|left, right| right.registered_at.cmp(&left.registered_at));
+    verified.sort_by(|left, right| {
+        right["timestamp"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&left["timestamp"].as_u64().unwrap_or(0))
+    });
     let mut waiting: Vec<_> = pending
         .into_iter()
         .filter(|row| row.address == address)
@@ -234,7 +264,7 @@ fn search_address(state: &AppState, address: &str) -> (StatusCode, Json<Value>) 
         Json(json!({
             "address": address,
             "pending": waiting.iter().map(pending_json).collect::<Vec<_>>(),
-            "verified": verified.iter().map(verified_json).collect::<Vec<_>>(),
+            "verified": verified,
         })),
     )
 }
@@ -253,13 +283,28 @@ async fn pending(State(state): State<SharedState>) -> (StatusCode, Json<Value>) 
 }
 
 async fn verified(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
-    match state.lines() {
-        Ok(mut lines) => {
-            lines.sort_by(|left, right| right.registered_at.cmp(&left.registered_at));
-            (
-                StatusCode::OK,
-                Json(Value::Array(lines.iter().map(verified_json).collect())),
-            )
+    let lines = match state.lines() {
+        Ok(lines) => lines,
+        Err(err) => return error_response(err),
+    };
+    match state.entries() {
+        Ok(mut entries) => {
+            let mut rows: Vec<Value> = entries
+                .drain(..)
+                .map(|entry| {
+                    let line = lines.iter().find(|line| {
+                        line.name == entry.name && line.kind_name() != "retarget"
+                    });
+                    verified_entry_json(&entry, line)
+                })
+                .collect();
+            rows.sort_by(|left, right| {
+                right["timestamp"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .cmp(&left["timestamp"].as_u64().unwrap_or(0))
+            });
+            (StatusCode::OK, Json(Value::Array(rows)))
         }
         Err(err) => error_response(err),
     }
@@ -274,15 +319,18 @@ fn pending_json(row: &crate::pending::Pending) -> Value {
     })
 }
 
-fn verified_json(line: &crate::log::LogLine) -> Value {
+fn verified_entry_json(entry: &crate::registry::Entry, line: Option<&crate::log::LogLine>) -> Value {
+    let timestamp = line.map(|line| line.registered_at).unwrap_or(0);
     let mut value = json!({
-        "address": line.owner,
-        "name": line.name,
+        "address": entry.owner,
+        "owner": entry.owner,
+        "resolved": entry.address,
+        "name": entry.name,
         "status": "registered",
-        "timestamp": line.registered_at,
-        "date": date_millis(line.registered_at),
+        "timestamp": timestamp,
+        "date": date_millis(timestamp),
     });
-    if let Some(tx) = line.display_tx() {
+    if let Some(tx) = line.and_then(|line| line.display_tx()) {
         value["txHash"] = json!(tx);
     }
     value
@@ -415,6 +463,99 @@ async fn verify(
                     "date": date_millis(row.registered_at),
                     "txHash": row.tx_id,
                 }
+            })),
+        ),
+        Err(err) => error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct GiftBody {
+    name: Option<String>,
+    address: Option<String>,
+    #[serde(rename = "publicKey")]
+    public_key: Option<String>,
+    signature: Option<crate::sign::Signature>,
+    nonce: Option<String>,
+}
+
+async fn gift(
+    State(state): State<SharedState>,
+    body: Result<Json<GiftBody>, axum::extract::rejection::JsonRejection>,
+) -> (StatusCode, Json<Value>) {
+    let Ok(Json(body)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Missing gift fields" })),
+        );
+    };
+    let (Some(name), Some(address), Some(public_key), Some(signature), Some(nonce)) = (
+        body.name,
+        body.address,
+        body.public_key,
+        body.signature,
+        body.nonce,
+    ) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Missing gift fields" })),
+        );
+    };
+    match state.gift(&name, &address, &public_key, &signature, &nonce) {
+        Ok(entry) => (
+            StatusCode::OK,
+            Json(json!({
+                "name": entry.name,
+                "owner": entry.owner,
+                "address": entry.address,
+                "status": "registered",
+            })),
+        ),
+        Err(err) => error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetAddressBody {
+    name: Option<String>,
+    address: Option<String>,
+    owner: Option<String>,
+    #[serde(rename = "publicKey")]
+    public_key: Option<String>,
+    signature: Option<crate::sign::Signature>,
+    nonce: Option<String>,
+}
+
+async fn set_address(
+    State(state): State<SharedState>,
+    body: Result<Json<SetAddressBody>, axum::extract::rejection::JsonRejection>,
+) -> (StatusCode, Json<Value>) {
+    let Ok(Json(body)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Missing address fields" })),
+        );
+    };
+    let (Some(name), Some(address), Some(owner), Some(public_key), Some(signature), Some(nonce)) = (
+        body.name,
+        body.address,
+        body.owner,
+        body.public_key,
+        body.signature,
+        body.nonce,
+    ) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Missing address fields" })),
+        );
+    };
+    match state.set_address(&name, &address, &owner, &public_key, &signature, &nonce) {
+        Ok(entry) => (
+            StatusCode::OK,
+            Json(json!({
+                "name": entry.name,
+                "owner": entry.owner,
+                "address": entry.address,
             })),
         ),
         Err(err) => error_response(err),

@@ -12,7 +12,7 @@ use nockapp_grpc::pb::public::v2::transaction_output::AmountRequired;
 use nockapp_grpc::pb::public::v2::{TransactionDetails, TransactionOutput};
 
 use crate::log::LogLine;
-use crate::registry::{Payment, Registry, Reject};
+use crate::registry::{Registry, Reject};
 
 /// Lock-root spelling of [`TREASURY`]. A payment from another wallet publishes
 /// this as the output note name.
@@ -44,6 +44,10 @@ pub enum VerifyFault {
     Parent { index: usize },
     Reject { index: usize, reject: Reject },
     Child { index: usize },
+    Kind { index: usize, kind: String },
+    BadGift { index: usize, reason: String },
+    BadRetarget { index: usize, reason: String },
+    ReusedNonce { index: usize, nonce: String },
 }
 
 impl std::fmt::Display for VerifyFault {
@@ -79,6 +83,16 @@ impl std::fmt::Display for VerifyFault {
                 write!(f, "log line {index} fails the registry: {}", reject.as_str())
             }
             Self::Child { index } => write!(f, "log line {index} has the wrong child root"),
+            Self::Kind { index, kind } => write!(f, "log line {index} has unknown kind {kind}"),
+            Self::BadGift { index, reason } => {
+                write!(f, "log line {index} is not a treasury gift: {reason}")
+            }
+            Self::BadRetarget { index, reason } => {
+                write!(f, "log line {index} is not an owner retarget: {reason}")
+            }
+            Self::ReusedNonce { index, nonce } => {
+                write!(f, "log line {index} reuses nonce {nonce}")
+            }
         }
     }
 }
@@ -194,72 +208,27 @@ pub fn verify_log(
     depth: u64,
 ) -> Result<Registry, VerifyFault> {
     let mut registry = Registry::empty();
+    let mut nonces = std::collections::HashSet::new();
     for (index, line) in lines.iter().enumerate() {
-        if line.chain_exempt() {
-            if line.parent_root != registry.root_str() {
-                return Err(VerifyFault::Parent { index });
+        match line.kind_name() {
+            "gift" => check_gift(index, line, &mut nonces)?,
+            "retarget" => check_retarget(index, line, &registry, &mut nonces)?,
+            "register" => {
+                if !line.chain_exempt() {
+                    check_register_spend(index, line, observed, tip, depth)?;
+                }
             }
-            let pay = Payment {
-                tx_id: line.tx_id.clone(),
-                amount: line.amount,
-                treasury: line.treasury.clone(),
-            };
-            let next = registry
-                .apply(&line.name, &line.owner, &pay)
-                .map_err(|reject| VerifyFault::Reject { index, reject })?;
-            if next.root_str() != line.child_root {
-                return Err(VerifyFault::Child { index });
-            }
-            registry = next;
-            continue;
-        }
-        let spend = observed.get(&line.tx_id).ok_or_else(|| VerifyFault::Missing {
-            index,
-            tx_id: line.tx_id.clone(),
-        })?;
-        let Some(height) = spend.block_height else {
-            return Err(VerifyFault::NotInBlock {
-                index,
-                tx_id: line.tx_id.clone(),
-            });
-        };
-        if !buried(tip, height, depth) {
-            return Err(VerifyFault::NotFinal {
-                index,
-                tx_id: line.tx_id.clone(),
-            });
-        }
-        if !line.legacy {
-            if !name_accepted(&spend.names, &line.name) {
-                return Err(VerifyFault::NameNotCommitted {
+            other => {
+                return Err(VerifyFault::Kind {
                     index,
-                    name: line.name.clone(),
+                    kind: other.to_string(),
                 });
             }
-            if !paid_by(&spend.payers, &line.owner) {
-                return Err(VerifyFault::NotFromOwner {
-                    index,
-                    owner: line.owner.clone(),
-                });
-            }
-        }
-        if spend.amount < line.amount {
-            return Err(VerifyFault::ChainUnderpaid {
-                index,
-                logged: line.amount,
-                on_chain: spend.amount,
-            });
         }
         if line.parent_root != registry.root_str() {
             return Err(VerifyFault::Parent { index });
         }
-        let pay = Payment {
-            tx_id: line.tx_id.clone(),
-            amount: line.amount,
-            treasury: line.treasury.clone(),
-        };
-        let next = registry
-            .apply(&line.name, &line.owner, &pay)
+        let next = crate::log::apply_line(&registry, line)
             .map_err(|reject| VerifyFault::Reject { index, reject })?;
         if next.root_str() != line.child_root {
             return Err(VerifyFault::Child { index });
@@ -267,6 +236,139 @@ pub fn verify_log(
         registry = next;
     }
     Ok(registry)
+}
+
+fn check_register_spend(
+    index: usize,
+    line: &LogLine,
+    observed: &HashMap<String, ChainSpend>,
+    tip: u64,
+    depth: u64,
+) -> Result<(), VerifyFault> {
+    let spend = observed.get(&line.tx_id).ok_or_else(|| VerifyFault::Missing {
+        index,
+        tx_id: line.tx_id.clone(),
+    })?;
+    let Some(height) = spend.block_height else {
+        return Err(VerifyFault::NotInBlock {
+            index,
+            tx_id: line.tx_id.clone(),
+        });
+    };
+    if !buried(tip, height, depth) {
+        return Err(VerifyFault::NotFinal {
+            index,
+            tx_id: line.tx_id.clone(),
+        });
+    }
+    if !line.legacy {
+        if !name_accepted(&spend.names, &line.name) {
+            return Err(VerifyFault::NameNotCommitted {
+                index,
+                name: line.name.clone(),
+            });
+        }
+        if !paid_by(&spend.payers, &line.owner) {
+            return Err(VerifyFault::NotFromOwner {
+                index,
+                owner: line.owner.clone(),
+            });
+        }
+    }
+    if spend.amount < line.amount {
+        return Err(VerifyFault::ChainUnderpaid {
+            index,
+            logged: line.amount,
+            on_chain: spend.amount,
+        });
+    }
+    Ok(())
+}
+
+fn check_gift(
+    index: usize,
+    line: &LogLine,
+    nonces: &mut std::collections::HashSet<String>,
+) -> Result<(), VerifyFault> {
+    remember_nonce(index, line, nonces)?;
+    let Some(signature) = &line.signature else {
+        return Err(VerifyFault::BadGift {
+            index,
+            reason: "missing signature".into(),
+        });
+    };
+    let message = crate::sign::payload("gift", &line.nonce, &line.name, &line.owner);
+    crate::sign::verify(
+        &line.public_key,
+        signature,
+        &message,
+        crate::registry::TREASURY,
+    )
+    .map_err(|err| VerifyFault::BadGift {
+        index,
+        reason: err.to_string(),
+    })
+}
+
+fn check_retarget(
+    index: usize,
+    line: &LogLine,
+    registry: &Registry,
+    nonces: &mut std::collections::HashSet<String>,
+) -> Result<(), VerifyFault> {
+    remember_nonce(index, line, nonces)?;
+    let Some(entry) = registry.lookup(&line.name) else {
+        return Err(VerifyFault::BadRetarget {
+            index,
+            reason: "name is not registered".into(),
+        });
+    };
+    if entry.owner != line.owner {
+        return Err(VerifyFault::BadRetarget {
+            index,
+            reason: "signer is not the owner".into(),
+        });
+    }
+    let Some(signature) = &line.signature else {
+        return Err(VerifyFault::BadRetarget {
+            index,
+            reason: "missing signature".into(),
+        });
+    };
+    let message = crate::sign::payload("set-address", &line.nonce, &line.name, line.resolution());
+    crate::sign::verify(&line.public_key, signature, &message, &entry.owner).map_err(|err| {
+        VerifyFault::BadRetarget {
+            index,
+            reason: err.to_string(),
+        }
+    })
+}
+
+fn remember_nonce(
+    index: usize,
+    line: &LogLine,
+    nonces: &mut std::collections::HashSet<String>,
+) -> Result<(), VerifyFault> {
+    if line.nonce.trim().is_empty() {
+        return Err(if line.kind_name() == "gift" {
+            VerifyFault::BadGift {
+                index,
+                reason: "missing nonce".into(),
+            }
+        } else {
+            VerifyFault::BadRetarget {
+                index,
+                reason: "missing nonce".into(),
+            }
+        });
+    }
+    if !nonces.insert(line.nonce.clone()) {
+        return Err(VerifyFault::ReusedNonce {
+            index,
+            nonce: line.nonce.clone(),
+        });
+    }
+    Ok(())
 }
 
 pub fn nicks(value: u64) -> Nicks {
@@ -335,12 +437,10 @@ mod tests {
             name: "ab.nock".into(),
             owner: "alice".into(),
             tx_id: "tx1".into(),
-            source_tx: String::new(),
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: "ignored-until-the-chain-check-passes".into(),
-            registered_at: 0,
-            legacy: false,
+            ..LogLine::default()
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(0, &["ab.nock"]));
@@ -424,12 +524,10 @@ mod tests {
             name: "ab.nock".into(),
             owner: "mallory".into(),
             tx_id: "tx1".into(),
-            source_tx: String::new(),
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: Registry::empty().root_str(),
-            registered_at: 0,
-            legacy: false,
+            ..LogLine::default()
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(327_680_000, &["ab.nock"]));
@@ -444,12 +542,10 @@ mod tests {
             name: "ab.nock".into(),
             owner: "alice".into(),
             tx_id: "tx1".into(),
-            source_tx: String::new(),
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: Registry::empty().root_str(),
-            registered_at: 0,
-            legacy: false,
+            ..LogLine::default()
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(327_680_000, &["ab.nock"]));
@@ -464,12 +560,10 @@ mod tests {
             name: "ab.nock".into(),
             owner: "alice".into(),
             tx_id: "tx1".into(),
-            source_tx: String::new(),
             amount: 327_680_000,
             treasury: TREASURY.into(),
             child_root: Registry::empty().root_str(),
-            registered_at: 0,
-            legacy: false,
+            ..LogLine::default()
         };
         let mut observed = HashMap::new();
         observed.insert("tx1".into(), spend(327_680_000, &["other.nock"]));

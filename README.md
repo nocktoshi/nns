@@ -69,10 +69,10 @@ curl -s 'http://127.0.0.1:3000/resolve?name=ab.nock'
 | --- | --- | --- |
 | GET | `/health` | `{"status":"ok"}` |
 | GET | `/status` | Root, size, treasury, finality depth |
-| GET | `/resolve?name=` | `{"address"}`, or 404 |
-| GET | `/resolve?address=` | `{"name"}` for the oldest registration, or 404 |
-| GET | `/search?name=` | Price in NOCK, `available`, `pending`, or `registered` |
-| GET | `/search?address=` | That address's pending and verified names |
+| GET | `/resolve?name=` | Resolution `address` and `owner`, or 404 |
+| GET | `/resolve?address=` | `{"name"}` for a name that resolves to that address, or 404 |
+| GET | `/search?name=` | Price in NOCK, `available`, `pending`, or `registered`, plus owner and resolution address |
+| GET | `/search?address=` | Names whose owner is that address, including the current resolution address |
 | GET | `/pending` | Reservations, newest first |
 | GET | `/verified` | Registrations, newest first |
 | GET | `/fee/:name` | Fee in nicks, or 400 |
@@ -80,6 +80,8 @@ curl -s 'http://127.0.0.1:3000/resolve?name=ab.nock'
 | GET | `/admission` | Chain admission, currently unavailable |
 | POST | `/register` | `{address, name}` reserves the name |
 | POST | `/verify` | `{address, name}` finalizes it after the buried fee |
+| POST | `/gift` | Treasury-signed `{name, address, publicKey, signature, nonce}` gifts a free name |
+| POST | `/set-address` | Owner-signed `{name, address, owner, publicKey, signature, nonce}` changes resolution |
 
 `POST /register` answers 400 for a bad name, a bad address, or a name already registered. A repeated reserve returns the original reservation. `POST /verify` answers 400 when nothing is pending or no matching payment is on chain, 402 when the spend is below the fee, 409 when the spend is not final, and 503 when the chain cannot be read. Prices on `/search` are whole NOCK: 5000, 500, and 100. The chain fee is that price in nicks.
 
@@ -88,6 +90,8 @@ curl -s 'http://127.0.0.1:3000/resolve?name=ab.nock'
 ```bash
 nns verify .nns-data/log.jsonl https://rpc.nockchain.net
 ```
+
+A log written before names stored a resolution address has old roots. `nns migrate-log` rewrites those roots. Boot refuses a log whose roots were produced by the old hash.
 
 The command loads each tx id from that node. It rejects a line whose owner did not authorize the spend, and a line whose in-block treasury sum is below the logged amount, then replays the line through the registry. Name order remains this registrar's until Nockchain can admit a registration proof. `GET /admission` records that trigger.
 
