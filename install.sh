@@ -35,7 +35,8 @@ if ! docker pull "$IMAGE"; then
 fi
 
 if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then
-  docker rm -f "$NAME" >/dev/null
+  docker stop -t 30 "$NAME" >/dev/null || true
+  docker rm "$NAME" >/dev/null
 fi
 
 docker run -d \

@@ -119,10 +119,14 @@ fn resolve_name(state: &AppState, name: &str) -> (StatusCode, Json<Value>) {
         );
     }
     match state.lookup(name) {
-        Ok(Some(entry)) => (
-            StatusCode::OK,
-            Json(json!({ "address": entry.address, "owner": entry.owner })),
-        ),
+        Ok(Some(entry)) => match state.chain_ready(name) {
+            Ok(true) => (
+                StatusCode::OK,
+                Json(json!({ "address": entry.address, "owner": entry.owner })),
+            ),
+            Ok(false) => pending_resolution(name),
+            Err(err) => error_response(err),
+        },
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Name not registered" })),
@@ -131,23 +135,49 @@ fn resolve_name(state: &AppState, name: &str) -> (StatusCode, Json<Value>) {
     }
 }
 
+fn pending_resolution(name: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::OK,
+        Json(json!({ "name": name, "status": "pending" })),
+    )
+}
+
 fn resolve_address(state: &AppState, address: &str) -> (StatusCode, Json<Value>) {
     match oldest_name(state, address) {
         Ok(Some(name)) => (StatusCode::OK, Json(json!({ "name": name }))),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Address not registered" })),
-        ),
+        Ok(None) => match unverified_for_address(state, address) {
+            Ok(Some(name)) => pending_resolution(&name),
+            Ok(None) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Address not registered" })),
+            ),
+            Err(err) => error_response(err),
+        },
         Err(err) => error_response(err),
     }
 }
 
+fn unverified_for_address(
+    state: &AppState,
+    address: &str,
+) -> Result<Option<String>, RegisterError> {
+    let entries = state.entries()?;
+    for entry in entries {
+        if entry.address == address && !state.chain_ready(&entry.name)? {
+            return Ok(Some(entry.name));
+        }
+    }
+    Ok(None)
+}
+
 fn oldest_name(state: &AppState, address: &str) -> Result<Option<String>, RegisterError> {
     let entries = state.entries()?;
-    Ok(entries
-        .into_iter()
-        .find(|entry| entry.address == address)
-        .map(|entry| entry.name))
+    for entry in entries {
+        if entry.address == address && state.chain_ready(&entry.name)? {
+            return Ok(Some(entry.name));
+        }
+    }
+    Ok(None)
 }
 
 async fn search(
@@ -182,6 +212,22 @@ fn search_name(state: &AppState, raw: &str) -> (StatusCode, Json<Value>) {
                 .find(|line| line.name == name && line.kind_name() != "retarget")
                 .map(|line| line.registered_at)
                 .unwrap_or(0);
+            let ready = match state.chain_ready(&name) {
+                Ok(ready) => ready,
+                Err(err) => return error_response(err),
+            };
+            if !ready {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "name": name,
+                        "price": price,
+                        "status": "pending",
+                        "owner": entry.owner,
+                        "registeredAt": registered_at,
+                    })),
+                );
+            }
             return (
                 StatusCode::OK,
                 Json(json!({
@@ -238,45 +284,79 @@ fn search_address(state: &AppState, address: &str) -> (StatusCode, Json<Value>) 
         Ok(entries) => entries,
         Err(err) => return error_response(err),
     };
-    let mut verified: Vec<_> = entries
+    let mut verified = Vec::new();
+    let mut waiting: Vec<_> = pending
         .into_iter()
-        .filter(|entry| entry.owner == address)
-        .map(|entry| {
-            let line = lines.iter().find(|line| {
-                line.name == entry.name && line.kind_name() != "retarget"
-            });
-            verified_entry_json(&entry, line)
-        })
+        .filter(|row| row.address == address)
+        .map(|row| pending_json(&row))
         .collect();
+    for entry in entries.into_iter().filter(|entry| entry.owner == address) {
+        let ready = match state.chain_ready(&entry.name) {
+            Ok(ready) => ready,
+            Err(err) => return error_response(err),
+        };
+        let line = lines
+            .iter()
+            .find(|line| line.name == entry.name && line.kind_name() != "retarget");
+        if ready {
+            verified.push(verified_entry_json(&entry, line));
+        } else {
+            waiting.push(unverified_json(&entry, line));
+        }
+    }
     verified.sort_by(|left, right| {
         right["timestamp"]
             .as_u64()
             .unwrap_or(0)
             .cmp(&left["timestamp"].as_u64().unwrap_or(0))
     });
-    let mut waiting: Vec<_> = pending
-        .into_iter()
-        .filter(|row| row.address == address)
-        .collect();
-    waiting.sort_by(|left, right| right.timestamp.cmp(&left.timestamp));
+    waiting.sort_by(|left, right| {
+        right["timestamp"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&left["timestamp"].as_u64().unwrap_or(0))
+    });
     (
         StatusCode::OK,
         Json(json!({
             "address": address,
-            "pending": waiting.iter().map(pending_json).collect::<Vec<_>>(),
+            "pending": waiting,
             "verified": verified,
         })),
     )
 }
 
 async fn pending(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
+    let lines = match state.lines() {
+        Ok(lines) => lines,
+        Err(err) => return error_response(err),
+    };
+    let entries = match state.entries() {
+        Ok(entries) => entries,
+        Err(err) => return error_response(err),
+    };
     match state.pending_rows() {
-        Ok(mut rows) => {
-            rows.sort_by(|left, right| right.timestamp.cmp(&left.timestamp));
-            (
-                StatusCode::OK,
-                Json(Value::Array(rows.iter().map(pending_json).collect())),
-            )
+        Ok(rows) => {
+            let mut out: Vec<Value> = rows.iter().map(pending_json).collect();
+            for entry in entries {
+                match state.chain_ready(&entry.name) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let line = lines.iter().find(|line| {
+                            line.name == entry.name && line.kind_name() != "retarget"
+                        });
+                        out.push(unverified_json(&entry, line));
+                    }
+                    Err(err) => return error_response(err),
+                }
+            }
+            out.sort_by(|left, right| {
+                right["timestamp"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .cmp(&left["timestamp"].as_u64().unwrap_or(0))
+            });
+            (StatusCode::OK, Json(Value::Array(out)))
         }
         Err(err) => error_response(err),
     }
@@ -288,16 +368,20 @@ async fn verified(State(state): State<SharedState>) -> (StatusCode, Json<Value>)
         Err(err) => return error_response(err),
     };
     match state.entries() {
-        Ok(mut entries) => {
-            let mut rows: Vec<Value> = entries
-                .drain(..)
-                .map(|entry| {
-                    let line = lines.iter().find(|line| {
-                        line.name == entry.name && line.kind_name() != "retarget"
-                    });
-                    verified_entry_json(&entry, line)
-                })
-                .collect();
+        Ok(entries) => {
+            let mut rows = Vec::new();
+            for entry in entries {
+                match state.chain_ready(&entry.name) {
+                    Ok(true) => {
+                        let line = lines.iter().find(|line| {
+                            line.name == entry.name && line.kind_name() != "retarget"
+                        });
+                        rows.push(verified_entry_json(&entry, line));
+                    }
+                    Ok(false) => {}
+                    Err(err) => return error_response(err),
+                }
+            }
             rows.sort_by(|left, right| {
                 right["timestamp"]
                     .as_u64()
@@ -316,6 +400,15 @@ fn pending_json(row: &crate::pending::Pending) -> Value {
         "name": row.name,
         "status": "pending",
         "timestamp": row.timestamp,
+    })
+}
+
+fn unverified_json(entry: &crate::registry::Entry, line: Option<&crate::log::LogLine>) -> Value {
+    json!({
+        "address": entry.owner,
+        "name": entry.name,
+        "status": "pending",
+        "timestamp": line.map(|line| line.registered_at).unwrap_or(0),
     })
 }
 

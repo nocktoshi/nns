@@ -5,7 +5,7 @@
 //! owner authorized the spend, whether a spend is buried, and whether a
 //! published log line agrees with a node.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nockapp_grpc::pb::common::v1::Nicks;
 use nockapp_grpc::pb::public::v2::transaction_output::AmountRequired;
@@ -48,6 +48,17 @@ pub enum VerifyFault {
     BadGift { index: usize, reason: String },
     BadRetarget { index: usize, reason: String },
     ReusedNonce { index: usize, nonce: String },
+}
+
+impl VerifyFault {
+    /// The node has not produced a buried spend yet. A syncing node looks
+    /// like this, and the registrar keeps serving the replayed log.
+    pub fn node_behind(&self) -> bool {
+        matches!(
+            self,
+            Self::Missing { .. } | Self::NotInBlock { .. } | Self::NotFinal { .. }
+        )
+    }
 }
 
 impl std::fmt::Display for VerifyFault {
@@ -196,6 +207,14 @@ fn distinct_labels<'a>(labels: impl Iterator<Item = &'a str>) -> Vec<String> {
     out
 }
 
+/// Names whose payment the node has confirmed. A name stays out of this
+/// set while the node has not returned a buried spend.
+#[derive(Debug)]
+pub struct ServingCheck {
+    pub registry: Registry,
+    pub verified: HashSet<String>,
+}
+
 /// Check each log line against an observed spend, then replay it.
 ///
 /// `observed` is what any Nockchain node reported for that tx id. A line
@@ -207,15 +226,45 @@ pub fn verify_log(
     tip: u64,
     depth: u64,
 ) -> Result<Registry, VerifyFault> {
+    inspect_log(lines, observed, tip, depth, true).map(|check| check.registry)
+}
+
+/// Same walk as [`verify_log`], except a spend the node has not returned
+/// leaves that name unverified instead of failing the log.
+pub fn inspect_serving(
+    lines: &[LogLine],
+    observed: &HashMap<String, ChainSpend>,
+    tip: u64,
+    depth: u64,
+) -> Result<ServingCheck, VerifyFault> {
+    inspect_log(lines, observed, tip, depth, false)
+}
+
+fn inspect_log(
+    lines: &[LogLine],
+    observed: &HashMap<String, ChainSpend>,
+    tip: u64,
+    depth: u64,
+    strict: bool,
+) -> Result<ServingCheck, VerifyFault> {
     let mut registry = Registry::empty();
     let mut nonces = std::collections::HashSet::new();
+    let mut verified = HashSet::new();
     for (index, line) in lines.iter().enumerate() {
         match line.kind_name() {
             "gift" => check_gift(index, line, &mut nonces)?,
             "retarget" => check_retarget(index, line, &registry, &mut nonces)?,
             "register" => {
-                if !line.chain_exempt() {
-                    check_register_spend(index, line, observed, tip, depth)?;
+                if line.chain_exempt() {
+                    verified.insert(line.name.clone());
+                } else {
+                    match check_register_spend(index, line, observed, tip, depth) {
+                        Ok(()) => {
+                            verified.insert(line.name.clone());
+                        }
+                        Err(err) if !strict && err.node_behind() => {}
+                        Err(err) => return Err(err),
+                    }
                 }
             }
             other => {
@@ -235,7 +284,7 @@ pub fn verify_log(
         }
         registry = next;
     }
-    Ok(registry)
+    Ok(ServingCheck { registry, verified })
 }
 
 fn check_register_spend(

@@ -2,6 +2,7 @@
 //! registrations cannot pass each other. The chain lookup happens before
 //! that lock is taken.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -43,6 +44,9 @@ struct Inner {
     log_path: PathBuf,
     pending_path: PathBuf,
     pending: Vec<Pending>,
+    /// Names whose payment the current node has confirmed. A paid name
+    /// stays out of this set until that spend is buried.
+    verified: HashSet<String>,
     /// Set when the log no longer matches the chain. Reads and writes stop.
     halt: Option<String>,
 }
@@ -87,14 +91,25 @@ impl AppState {
         let registry = log::replay(&lines).map_err(BootError::Replay)?;
         let pending_path = pending::path_for(&log_path);
         let pending = pending::load(&pending_path).map_err(BootError::Pending)?;
-        if !chain.is_closed() {
+        let verified = if chain.is_closed() {
+            names_in(&registry)
+        } else {
             let loaded = chain
                 .load_spends(&lines)
                 .await
                 .map_err(|err| BootError::Chain(err.to_string()))?;
-            fee::verify_log(&lines, &loaded.spends, loaded.tip, finality_depth)
-                .map_err(|err| BootError::Chain(err.to_string()))?;
-        }
+            match fee::inspect_serving(&lines, &loaded.spends, loaded.tip, finality_depth) {
+                Ok(check) => {
+                    if check.verified.len() < registry.entries.len() {
+                        tracing::warn!(
+                            "chain has not confirmed every payment; unverified names stay pending"
+                        );
+                    }
+                    check.verified
+                }
+                Err(err) => return Err(BootError::Chain(err.to_string())),
+            }
+        };
         Ok(Arc::new(Self {
             inner: Mutex::new(Inner {
                 registry,
@@ -102,6 +117,7 @@ impl AppState {
                 log_path,
                 pending_path,
                 pending,
+                verified,
                 halt: None,
             }),
             chain,
@@ -109,9 +125,10 @@ impl AppState {
         }))
     }
 
-    /// Reload the log's transactions. A chain that disagrees with a line
-    /// stops the registrar. A transport failure leaves the previous halt bit
-    /// alone. A matching chain clears a halt left by an earlier reorg.
+    /// Reload the log's transactions. A returned spend that disagrees with a
+    /// line stops the registrar. A node that has not caught up leaves the
+    /// API serving. A transport failure leaves the previous halt bit alone.
+    /// A matching chain clears a halt left by an earlier reorg.
     pub async fn reconcile(&self) -> Result<(), String> {
         if self.chain.is_closed() {
             return Ok(());
@@ -129,7 +146,7 @@ impl AppState {
             .load_spends(&lines)
             .await
             .map_err(|err| err.to_string())?;
-        let verified = fee::verify_log(&lines, &loaded.spends, loaded.tip, self.finality_depth);
+        let checked = fee::inspect_serving(&lines, &loaded.spends, loaded.tip, self.finality_depth);
         let mut inner = self
             .inner
             .lock()
@@ -138,7 +155,18 @@ impl AppState {
         if current != marker {
             return Ok(());
         }
-        inner.halt = verified.err().map(|err| err.to_string());
+        match checked {
+            Ok(check) => {
+                if check.verified.len() < inner.registry.entries.len() {
+                    tracing::warn!(
+                        "chain has not confirmed every payment; unverified names stay pending"
+                    );
+                }
+                inner.verified = check.verified;
+                inner.halt = None;
+            }
+            Err(err) => inner.halt = Some(err.to_string()),
+        }
         Ok(())
     }
 
@@ -186,6 +214,17 @@ impl AppState {
     pub fn lookup(&self, name: &str) -> Result<Option<Entry>, RegisterError> {
         self.unavailable()?;
         Ok(self.lock()?.registry.lookup(name.trim()).cloned())
+    }
+
+    /// True once the node has confirmed this name's payment, or the name
+    /// came from the previous registrar and needs no chain check.
+    pub fn chain_ready(&self, name: &str) -> Result<bool, RegisterError> {
+        self.unavailable()?;
+        let inner = self.lock()?;
+        if self.chain.is_closed() {
+            return Ok(true);
+        }
+        Ok(inner.verified.contains(name.trim()))
     }
 
     /// Reserve `name` for `address`. A second call returns the original reservation.
@@ -427,6 +466,7 @@ impl AppState {
         };
         inner.registry = next;
         inner.lines.push(line);
+        inner.verified.insert(name.to_string());
         Ok(registered)
     }
 
@@ -599,6 +639,14 @@ impl AppState {
         inner.lines.push(line);
         Ok(entry)
     }
+}
+
+fn names_in(registry: &crate::registry::Registry) -> HashSet<String> {
+    registry
+        .entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect()
 }
 
 fn nonce_used(lines: &[LogLine], nonce: &str) -> bool {
