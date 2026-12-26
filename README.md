@@ -61,7 +61,7 @@ curl -s -X POST http://127.0.0.1:3000/verify \
 curl -s 'http://127.0.0.1:3000/resolve?name=ab.nock'
 ```
 
-`address` is the base58 name of a note the fee transaction spent. Public transaction details publish that name, not the Schnorr pubkey. `POST /register` only reserves the name. `POST /verify` waits until the transaction is in a block and buried by `finality_depth` blocks. A treasury output's note name must be the lock root `A3LoWjxurwiyzhkv8sgDv2MVu9PwgWHmqoncXw9GEQ5M3qx46svvadE`. The sum of those outputs must cover the fee. Public details do not include note-data, so they do not show which name the payment committed. A configured chain is checked again on boot and every 30 seconds. If a buried payment no longer matches its log line, the process stops serving names until a later check agrees.
+`address` is the base58 name of a note the fee transaction spent. Public transaction details publish that name, not the Schnorr pubkey. `POST /register` only reserves the name. `POST /verify` waits until the transaction is in a block and buried by `finality_depth` blocks. A treasury output's note name must be the lock root `A3LoWjxurwiyzhkv8sgDv2MVu9PwgWHmqoncXw9GEQ5M3qx46svvadE`. The sum of those outputs must cover the fee. Public details do not include note-data, so they do not show which name the payment committed. A configured chain is checked on boot. After that the registrar reloads only a payment the node has not confirmed. If a returned spend disagrees with its log line, the process stops serving names until a later check agrees.
 
 ## HTTP
 

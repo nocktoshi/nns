@@ -31,7 +31,7 @@ make build
 ./target/release/nns
 ```
 
-`nns.toml` sets `chain_endpoint` and `finality_depth` (default 10). `NNS_CHAIN_ENDPOINT` overrides the endpoint. With no endpoint the process serves a local log and refuses every registration. With an endpoint, boot reloads every logged tx id. If the node has not returned a spend yet, or the spend is not buried, the process still serves, and that name stays `pending` until the payment is verified. It refuses to serve if a returned spend was not authorized by the owner, or the treasury sum is below the logged amount. The same check runs every 30 seconds. A returned spend that disagrees stops name reads and registrations until a later check agrees.
+`nns.toml` sets `chain_endpoint` and `finality_depth` (default 10). `NNS_CHAIN_ENDPOINT` overrides the endpoint. With no endpoint the process serves a local log and refuses every registration. With an endpoint, boot reloads every logged tx id. If the node has not returned a spend yet, or the spend is not buried, the process still serves, and that name stays `pending` until the payment is verified. It refuses to serve if a returned spend was not authorized by the owner, or the treasury sum is below the logged amount. After boot, the registrar reloads only those unconfirmed payments, every 30 seconds, and stops asking once a payment is buried. The registrar paces those reads so a public node does not answer 429, and a payment check waits out that limit. A returned spend that disagrees stops name reads and registrations until a later check agrees.
 
 | Variable | Default | Role |
 | --- | --- | --- |

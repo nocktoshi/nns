@@ -4,9 +4,12 @@
 //! `verify_file` calls it again so a published log line can be checked by
 //! anyone with a node.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use nockapp_grpc::pb::common::v1::{Base58Hash, PageRequest};
 use nockapp_grpc::pb::public::v2::nockchain_block_service_client::NockchainBlockServiceClient;
@@ -32,13 +35,97 @@ pub struct Loaded {
 }
 
 #[derive(Clone, Debug)]
+#[allow(private_interfaces)]
 pub enum ChainView {
     Closed,
-    Rpc { endpoint: String },
+    Rpc {
+        endpoint: String,
+        gate: Arc<RpcGate>,
+    },
     Scripted {
         spends: Arc<Mutex<HashMap<String, ChainSpend>>>,
         tip: Arc<Mutex<u64>>,
     },
+}
+
+/// `rpc.nockchain.net` accepts about 10 calls, then answers 429 for about
+/// 11 seconds. Stay under that burst, and share the budget between a
+/// payment check and the log recheck.
+const RPC_WINDOW: Duration = Duration::from_secs(12);
+const RPC_BUDGET: usize = 8;
+const RPC_COOLDOWN: Duration = Duration::from_secs(12);
+
+#[derive(Debug)]
+pub(crate) struct RpcGate {
+    budget: tokio::sync::Mutex<RpcBudget>,
+}
+
+#[derive(Debug)]
+struct RpcBudget {
+    recent: VecDeque<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+impl RpcGate {
+    fn new() -> Self {
+        Self {
+            budget: tokio::sync::Mutex::new(RpcBudget {
+                recent: VecDeque::new(),
+                cooldown_until: None,
+            }),
+        }
+    }
+
+    async fn acquire(&self) {
+        loop {
+            let wait = {
+                let mut budget = self.budget.lock().await;
+                let now = Instant::now();
+                if let Some(until) = budget.cooldown_until {
+                    if now < until {
+                        Some(until.saturating_duration_since(now))
+                    } else {
+                        budget.cooldown_until = None;
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(wait) = wait {
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            let wait = {
+                let mut budget = self.budget.lock().await;
+                let now = Instant::now();
+                while budget
+                    .recent
+                    .front()
+                    .is_some_and(|seen| now.saturating_duration_since(*seen) >= RPC_WINDOW)
+                {
+                    budget.recent.pop_front();
+                }
+                if budget.recent.len() >= RPC_BUDGET {
+                    let oldest = *budget.recent.front().expect("budget window");
+                    Some(RPC_WINDOW.saturating_sub(now.saturating_duration_since(oldest)))
+                } else {
+                    budget.recent.push_back(now);
+                    None
+                }
+            };
+            match wait {
+                Some(wait) if !wait.is_zero() => tokio::time::sleep(wait).await,
+                Some(_) => tokio::task::yield_now().await,
+                None => return,
+            }
+        }
+    }
+
+    async fn note_rate_limit(&self) {
+        let mut budget = self.budget.lock().await;
+        budget.cooldown_until = Some(Instant::now() + RPC_COOLDOWN);
+    }
 }
 
 #[derive(Debug)]
@@ -66,7 +153,10 @@ impl ChainView {
         if endpoint.trim().is_empty() {
             Self::Closed
         } else {
-            Self::Rpc { endpoint }
+            Self::Rpc {
+                endpoint,
+                gate: Arc::new(RpcGate::new()),
+            }
         }
     }
 
@@ -127,13 +217,13 @@ impl ChainView {
                 }
                 Ok(found)
             }
-            Self::Rpc { endpoint } => {
-                scan_for_payment(endpoint, owner, name, not_before_ms, min_amount).await
+            Self::Rpc { endpoint, gate } => {
+                scan_for_payment(endpoint, gate, owner, name, not_before_ms, min_amount).await
             }
         }
     }
 
-    /// Change a scripted spend. A later [`crate::state::AppState::reconcile`] sees it.
+    /// Change a scripted spend. A later recheck of an unconfirmed name sees it.
     pub fn revise(&self, tx_id: &str, amount: u64, height: Option<u64>) {
         let Self::Scripted { spends, .. } = self else {
             return;
@@ -156,7 +246,7 @@ impl ChainView {
             Self::Closed => Err(ObserveError::Unavailable(
                 "chain endpoint is not configured".into(),
             )),
-            Self::Rpc { endpoint } => observe_rpc(endpoint, tx_id).await,
+            Self::Rpc { endpoint, gate } => observe_rpc(endpoint, gate, tx_id).await,
             Self::Scripted { spends, tip } => {
                 let spends = spends
                     .lock()
@@ -175,25 +265,30 @@ impl ChainView {
     /// A transport failure aborts: the check did not happen. `tip` is the
     /// lowest tip seen, so a buried check cannot use a stale high value.
     pub async fn load_spends(&self, lines: &[LogLine]) -> Result<Loaded, ObserveError> {
-        let mut spends = HashMap::new();
-        let mut tip = None;
-        for line in lines {
-            if !line.needs_chain() || spends.contains_key(&line.tx_id) {
-                continue;
-            }
-            match self.observe(&line.tx_id).await {
-                Ok(observed) => {
-                    tip = Some(tip.map_or(observed.tip, |seen: u64| seen.min(observed.tip)));
-                    spends.insert(line.tx_id.clone(), observed.spend);
+        match self {
+            Self::Rpc { endpoint, gate } => load_spends_rpc(endpoint, gate, lines).await,
+            _ => {
+                let mut spends = HashMap::new();
+                let mut tip = None;
+                for line in lines {
+                    if !line.needs_chain() || spends.contains_key(&line.tx_id) {
+                        continue;
+                    }
+                    match self.observe(&line.tx_id).await {
+                        Ok(observed) => {
+                            tip = Some(tip.map_or(observed.tip, |seen: u64| seen.min(observed.tip)));
+                            spends.insert(line.tx_id.clone(), observed.spend);
+                        }
+                        Err(ObserveError::NotFound) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
-                Err(ObserveError::NotFound) => {}
-                Err(err) => return Err(err),
+                Ok(Loaded {
+                    spends,
+                    tip: tip.unwrap_or(0),
+                })
             }
         }
-        Ok(Loaded {
-            spends,
-            tip: tip.unwrap_or(0),
-        })
     }
 }
 
@@ -233,29 +328,37 @@ const RATE_LIMIT_MESSAGE: &str =
     "the Nockchain node is rate limiting requests; wait a moment and try again";
 
 /// A public node answers HTTP 429 with a body tonic tries to read as gRPC,
-/// which surfaces as "invalid compression flag: 101". Retry those, then say
-/// what actually happened.
+/// which surfaces as "invalid compression flag: 101". Wait out the lockout
+/// and try again, then say what actually happened.
 macro_rules! retry_rpc {
-    ($call:expr) => {{
-        let mut wait = std::time::Duration::from_millis(200);
-        let mut outcome = Err(ObserveError::Unavailable(RATE_LIMIT_MESSAGE.into()));
-        for attempt in 1..=4 {
+    ($gate:expr, $call:expr) => {{
+        let gate = $gate;
+        let mut limited = None;
+        let mut outcome = None;
+        for attempt in 1..=3 {
+            gate.acquire().await;
             match $call.await {
                 Ok(value) => {
-                    outcome = Ok(value);
+                    outcome = Some(Ok(value));
                     break;
                 }
-                Err(err) if is_rate_limited(&err) && attempt < 4 => {
-                    tokio::time::sleep(wait).await;
-                    wait = (wait * 2).min(std::time::Duration::from_millis(800));
+                Err(err) if is_rate_limited(&err) => {
+                    gate.note_rate_limit().await;
+                    limited = Some(err);
+                    if attempt == 3 {
+                        break;
+                    }
                 }
                 Err(err) => {
-                    outcome = Err(status_error(err));
+                    outcome = Some(Err(status_error(err)));
                     break;
                 }
             }
         }
-        outcome
+        match outcome {
+            Some(result) => result,
+            None => Err(status_error(limited.expect("rate limited"))),
+        }
     }};
 }
 
@@ -297,6 +400,7 @@ fn note_candidate(found: &mut Vec<Observed>, observed: Observed, min_amount: u64
 /// as one spend covers `min_amount`.
 async fn scan_for_payment(
     endpoint: &str,
+    gate: &RpcGate,
     owner: &str,
     name: &str,
     not_before_ms: u64,
@@ -305,7 +409,7 @@ async fn scan_for_payment(
     let mut client = NockchainBlockServiceClient::connect(endpoint.to_string())
         .await
         .map_err(|err| ObserveError::Unavailable(format!("block service connect failed: {err}")))?;
-    let tip = tip_height(&mut client).await?;
+    let tip = tip_height(&mut client, gate).await?;
     let mut page_token = String::new();
     let mut found = Vec::new();
     let mut checked = 0usize;
@@ -317,7 +421,7 @@ async fn scan_for_payment(
                 ..PageRequest::default()
             }),
         };
-        let res = retry_rpc!(client.get_blocks(req.clone()))?.into_inner();
+        let res = retry_rpc!(gate, client.get_blocks(req.clone()))?.into_inner();
         let blocks = match res.result {
             Some(get_blocks_response::Result::Blocks(blocks)) => blocks,
             Some(get_blocks_response::Result::Error(err)) => {
@@ -346,7 +450,7 @@ async fn scan_for_payment(
                 if tx_id.is_empty() || found.iter().any(|hit| hit.spend.tx_id == tx_id) {
                     continue;
                 }
-                let observed = match read_spend(&mut client, tx_id, tip).await {
+                let observed = match read_spend(&mut client, gate, tx_id, tip).await {
                     Ok(observed) => observed,
                     Err(ObserveError::NotFound) => continue,
                     Err(err) => return Err(err),
@@ -377,6 +481,7 @@ fn millis_of(timestamp: u64) -> u64 {
 
 async fn read_spend(
     client: &mut NockchainBlockServiceClient<tonic::transport::Channel>,
+    gate: &RpcGate,
     tx_id: &str,
     tip: u64,
 ) -> Result<Observed, ObserveError> {
@@ -387,7 +492,7 @@ async fn read_spend(
             hash: tx_id.to_string(),
         }),
     };
-    let res = retry_rpc!(client.get_transaction_details(req.clone()))?.into_inner();
+    let res = retry_rpc!(gate, client.get_transaction_details(req.clone()))?.into_inner();
     match res.result {
         Some(get_transaction_details_response::Result::Details(details)) => Ok(Observed {
             spend: ChainSpend {
@@ -420,16 +525,46 @@ async fn read_spend(
     }
 }
 
-async fn observe_rpc(endpoint: &str, tx_id: &str) -> Result<Observed, ObserveError> {
-    let mut client = NockchainBlockServiceClient::connect(endpoint.to_string())
+async fn observe_rpc(endpoint: &str, gate: &RpcGate, tx_id: &str) -> Result<Observed, ObserveError> {
+    let mut client = connect_blocks(endpoint).await?;
+    let tip = tip_height(&mut client, gate).await?;
+    read_spend(&mut client, gate, tx_id, tip).await
+}
+
+async fn load_spends_rpc(
+    endpoint: &str,
+    gate: &RpcGate,
+    lines: &[LogLine],
+) -> Result<Loaded, ObserveError> {
+    let mut client = connect_blocks(endpoint).await?;
+    let tip = tip_height(&mut client, gate).await?;
+    let mut spends = HashMap::new();
+    for line in lines {
+        if !line.needs_chain() || spends.contains_key(&line.tx_id) {
+            continue;
+        }
+        match read_spend(&mut client, gate, &line.tx_id, tip).await {
+            Ok(observed) => {
+                spends.insert(line.tx_id.clone(), observed.spend);
+            }
+            Err(ObserveError::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Loaded { spends, tip })
+}
+
+async fn connect_blocks(
+    endpoint: &str,
+) -> Result<NockchainBlockServiceClient<tonic::transport::Channel>, ObserveError> {
+    NockchainBlockServiceClient::connect(endpoint.to_string())
         .await
-        .map_err(|err| ObserveError::Unavailable(format!("block service connect failed: {err}")))?;
-    let tip = tip_height(&mut client).await?;
-    read_spend(&mut client, tx_id, tip).await
+        .map_err(|err| ObserveError::Unavailable(format!("block service connect failed: {err}")))
 }
 
 async fn tip_height(
     client: &mut NockchainBlockServiceClient<tonic::transport::Channel>,
+    gate: &RpcGate,
 ) -> Result<u64, ObserveError> {
     let req = GetBlocksRequest {
         page: Some(PageRequest {
@@ -438,7 +573,7 @@ async fn tip_height(
             ..PageRequest::default()
         }),
     };
-    let res = retry_rpc!(client.get_blocks(req.clone()))?.into_inner();
+    let res = retry_rpc!(gate, client.get_blocks(req.clone()))?.into_inner();
     match res.result {
         Some(get_blocks_response::Result::Blocks(blocks)) => Ok(blocks.current_height),
         Some(get_blocks_response::Result::Error(err)) => Err(ObserveError::Unavailable(err.message)),
@@ -460,6 +595,31 @@ mod tests {
             status_error(err),
             ObserveError::Unavailable(message) if message == RATE_LIMIT_MESSAGE
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ninth_call_waits_for_the_public_window() {
+        let gate = Arc::new(RpcGate::new());
+        for _ in 0..RPC_BUDGET {
+            gate.acquire().await;
+        }
+        let waiter = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.acquire().await }
+        });
+        tokio::time::sleep(RPC_WINDOW - Duration::from_secs(1)).await;
+        assert!(!waiter.is_finished());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        waiter.await.expect("acquire");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_holds_the_next_call_for_the_cooldown() {
+        let gate = RpcGate::new();
+        gate.note_rate_limit().await;
+        let started = tokio::time::Instant::now();
+        gate.acquire().await;
+        assert!(started.elapsed() >= RPC_COOLDOWN);
     }
 
     fn spend(tx_id: &str, amount: u64, height: Option<u64>, payer: &str, name: &str) -> ChainSpend {

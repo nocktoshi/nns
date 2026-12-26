@@ -54,7 +54,7 @@ The name being registered is the name in `POST /register` and `POST /verify`. Pu
 
 The owner is the base58 name of an input note. A string that is not one of those names did not pay, and the registrar answers `payment is not from the owner`. The kernel does not decode the signature.
 
-The public log lists every accepted step. On boot, and every 30 seconds after, the registrar reloads each `tx-id`. It stops serving when a line is not buried, the owner did not authorize the spend, or the in-block treasury sum is below the logged amount. `nns verify` applies that same check. A chain that is down does not by itself clear a log the last successful check accepted. Name order remains the registrar's until chain admission exists.
+The public log lists every accepted step. On boot the registrar reloads each `tx-id`. After that it reloads only a payment the node has not confirmed. It stops serving when a returned spend was not authorized by the owner, or the in-block treasury sum is below the logged amount. A line the node has not buried stays pending. `nns verify` reloads every `tx-id`. A chain that is down does not by itself clear a log the last successful check accepted. Name order remains the registrar's until chain admission exists.
 
 Chain admission does not exist. `GET /admission` says so. The registrar stays the source of truth for which registration came first.
 

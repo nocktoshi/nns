@@ -290,6 +290,17 @@ fn inspect_log(
     Ok(ServingCheck { registry, verified })
 }
 
+/// Confirm one logged registration against the spend a node returned.
+pub fn confirm_register(
+    index: usize,
+    line: &LogLine,
+    observed: &HashMap<String, ChainSpend>,
+    tip: u64,
+    depth: u64,
+) -> Result<(), VerifyFault> {
+    check_register_spend(index, line, observed, tip, depth)
+}
+
 fn check_register_spend(
     index: usize,
     line: &LogLine,

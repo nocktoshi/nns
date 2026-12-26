@@ -125,28 +125,57 @@ impl AppState {
         }))
     }
 
-    /// Reload the log's transactions. A returned spend that disagrees with a
-    /// line stops the registrar. A node that has not caught up leaves the
-    /// API serving. A transport failure leaves the previous halt bit alone.
-    /// A matching chain clears a halt left by an earlier reorg.
+    /// Recheck only payments the node has not confirmed yet. A buried
+    /// registration stays verified. A returned spend that disagrees with an
+    /// unconfirmed line stops the registrar. A node that has not caught up
+    /// leaves the API serving. A transport failure leaves the previous halt
+    /// bit alone. A matching unconfirmed payment clears that halt.
     pub async fn reconcile(&self) -> Result<(), String> {
         if self.chain.is_closed() {
             return Ok(());
         }
-        let (lines, marker) = {
+        let (pending, marker) = {
             let inner = self
                 .inner
                 .lock()
                 .map_err(|_| "registry lock poisoned".to_string())?;
+            let pending: Vec<_> = inner
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.needs_chain() && !inner.verified.contains(&line.name))
+                .map(|(index, line)| (index, line.clone()))
+                .collect();
             let marker = inner.lines.last().map(|line| line.child_root.clone());
-            (inner.lines.clone(), marker)
+            (pending, marker)
         };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let lines: Vec<_> = pending.iter().map(|(_, line)| line.clone()).collect();
         let loaded = self
             .chain
             .load_spends(&lines)
             .await
             .map_err(|err| err.to_string())?;
-        let checked = fee::inspect_serving(&lines, &loaded.spends, loaded.tip, self.finality_depth);
+        let mut confirmed = Vec::new();
+        let mut fault = None;
+        for (index, line) in &pending {
+            match fee::confirm_register(
+                *index,
+                line,
+                &loaded.spends,
+                loaded.tip,
+                self.finality_depth,
+            ) {
+                Ok(()) => confirmed.push(line.name.clone()),
+                Err(err) if err.node_behind() => {}
+                Err(err) => {
+                    fault = Some(err.to_string());
+                    break;
+                }
+            }
+        }
         let mut inner = self
             .inner
             .lock()
@@ -155,18 +184,19 @@ impl AppState {
         if current != marker {
             return Ok(());
         }
-        match checked {
-            Ok(check) => {
-                if check.verified.len() < inner.registry.entries.len() {
-                    tracing::warn!(
-                        "chain has not confirmed every payment; unverified names stay pending"
-                    );
-                }
-                inner.verified = check.verified;
-                inner.halt = None;
-            }
-            Err(err) => inner.halt = Some(err.to_string()),
+        if let Some(reason) = fault {
+            inner.halt = Some(reason);
+            return Ok(());
         }
+        for name in confirmed {
+            inner.verified.insert(name);
+        }
+        if inner.verified.len() < inner.registry.entries.len() {
+            tracing::warn!(
+                "chain has not confirmed every payment; unverified names stay pending"
+            );
+        }
+        inner.halt = None;
         Ok(())
     }
 

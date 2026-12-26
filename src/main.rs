@@ -105,7 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             if let Err(err) = watcher.reconcile().await {
-                tracing::warn!("chain recheck did not finish: {err}");
+                tracing::warn!("unconfirmed payment check did not finish: {err}");
             }
         }
     });

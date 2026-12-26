@@ -290,7 +290,7 @@ async fn empty_owner_and_bad_name_never_reach_the_chain() {
 }
 
 #[tokio::test]
-async fn a_reorg_that_removes_the_fee_stops_the_registrar() {
+async fn a_verified_payment_is_not_rechecked() {
     let dir = tempfile::tempdir().unwrap();
     let chain = paid_chain();
     let state = AppState::boot(
@@ -308,35 +308,33 @@ async fn a_reorg_that_removes_the_fee_stops_the_registrar() {
     state.reconcile().await.unwrap();
 
     let (status, body) = call(router, get("/resolve?name=ab.nock")).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(body["error"].as_str().unwrap().contains("chain paid 0"));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["address"], ALICE);
 }
 
 #[tokio::test]
-async fn a_recheck_that_cannot_find_the_spend_keeps_serving() {
+async fn an_unconfirmed_payment_is_rechecked_until_it_is_buried() {
     let dir = tempfile::tempdir().unwrap();
+    let path = log::default_path(dir.path());
     let chain = paid_chain();
-    let state = AppState::boot(
-        log::default_path(dir.path()),
-        chain.clone(),
-        fee::FINALITY_DEPTH,
-    )
-    .await
-    .unwrap();
-    let router = api::router(state.clone());
-    let (status, _) = finalize(router.clone(), "ab.nock", ALICE).await;
+    let state = AppState::boot(path.clone(), chain, fee::FINALITY_DEPTH)
+        .await
+        .unwrap();
+    let router = api::router(state);
+    let (status, _) = finalize(router, "ab.nock", ALICE).await;
     assert_eq!(status, StatusCode::OK);
 
-    chain.revise("tx1", SHORT, None);
-    state.reconcile().await.unwrap();
+    let catching_up = ChainView::scripted(100, [spend("tx1", SHORT, None, &[ALICE], "ab.nock")]);
+    let state = AppState::boot(path, catching_up.clone(), fee::FINALITY_DEPTH)
+        .await
+        .unwrap();
+    assert!(!state.chain_ready("ab.nock").unwrap());
 
-    let (status, body) = call(router.clone(), get("/resolve?name=ab.nock")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["status"], "pending");
-    assert!(body.get("address").is_none());
-
-    chain.revise("tx1", SHORT, Some(50));
+    catching_up.revise("tx1", SHORT, Some(50));
     state.reconcile().await.unwrap();
+    assert!(state.chain_ready("ab.nock").unwrap());
+
+    let router = api::router(state);
     let (status, body) = call(router, get("/resolve?name=ab.nock")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["address"], ALICE);

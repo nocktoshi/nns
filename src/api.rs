@@ -75,7 +75,7 @@ fn status_body(state: &AppState) -> Result<Value, String> {
         "finality_depth": state.finality_depth(),
         "treasury": TREASURY,
         "admission": admission.available,
-        "fee_check": "the registrar reads the spend, requires the owner to have authorized it, requires the treasury output to commit the name, and rechecks the log against a Nockchain node",
+        "fee_check": "the registrar reads the spend, requires the owner to have authorized it, requires the treasury output to commit the name, and rechecks a payment until the node confirms it",
     }))
 }
 

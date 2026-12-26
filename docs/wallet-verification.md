@@ -17,4 +17,4 @@ nns verify .nns-data/log.jsonl https://rpc.nockchain.net
 
 The treasury output counts when its note name is the lock root `A3LoWjxurwiyzhkv8sgDv2MVu9PwgWHmqoncXw9GEQ5M3qx46svvadE`.
 
-The registrar runs this check on boot and every 30 seconds. While the check is failing, `/resolve` and `/register` answer 503.
+The registrar runs this check on boot. After that it reloads only a payment the node has not confirmed. `nns verify` reloads every `tx-id`. While a returned spend disagrees with the log, `/resolve` and `/register` answer 503.
