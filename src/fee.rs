@@ -252,7 +252,10 @@ fn inspect_log(
     let mut verified = HashSet::new();
     for (index, line) in lines.iter().enumerate() {
         match line.kind_name() {
-            "gift" => check_gift(index, line, &mut nonces)?,
+            "gift" => {
+                check_gift(index, line, &mut nonces)?;
+                verified.insert(line.name.clone());
+            }
             "retarget" => check_retarget(index, line, &registry, &mut nonces)?,
             "register" => {
                 if line.chain_exempt() {

@@ -228,6 +228,48 @@ async fn the_owner_can_retarget_and_a_stranger_cannot() {
 }
 
 #[tokio::test]
+async fn a_treasury_gift_resolves_without_a_chain_payment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = log::default_path(dir.path());
+    let recipient = "CD4EJRwA37YTAxZCEnxd3L3aPqw2s4erGdm5XsLxcpxmA5MkuVnA4Qh";
+    let parent = crate::registry::Registry::empty();
+    let next = parent.gift(TREASURY, "yam.nock", recipient).unwrap();
+    let line = LogLine {
+        parent_root: parent.root_str(),
+        name: "yam.nock".into(),
+        owner: recipient.into(),
+        treasury: TREASURY.into(),
+        child_root: next.root_str(),
+        registered_at: 1,
+        kind: "gift".into(),
+        address: recipient.into(),
+        public_key: "0109f0736985ee2f82a6991c774b5cc77605f0ab4bf2be049c4349cdfe7a0184ebb640653554d7b1fda2b255586330d0824a630e410c750795bb5c264ade6f4473e1132c049dcd6dfbbedc6fe17ba67bc763888a00ec9775c58732f6d729079ded".into(),
+        signature: Some(Signature {
+            c: "eca7e3f96c14ad0a40b89c4a9e3d9efd52508b31cb67fb9e468a178d42e5540e".into(),
+            s: "7b265c9be5ce647aae050b7a6ccaa807d021ee7e70ef200edcd103f56b430314".into(),
+        }),
+        nonce: "0137e6b1-6170-4196-85d7-1358512cd42f".into(),
+        ..LogLine::default()
+    };
+    log::append(&path, &line).unwrap();
+
+    let state = AppState::boot(path, ChainView::scripted(100, []), fee::FINALITY_DEPTH)
+        .await
+        .unwrap();
+    assert!(state.chain_ready("yam.nock").unwrap());
+    let router = api::router(state);
+    let (status, resolved) = call(router.clone(), get("/resolve?name=yam.nock")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resolved["address"], recipient);
+    assert_eq!(resolved["owner"], recipient);
+
+    let (status, search) = call(router, get("/search?name=yam.nock")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(search["status"], "registered");
+    assert_eq!(search["address"], recipient);
+}
+
+#[tokio::test]
 async fn verify_log_rejects_a_gift_that_is_not_from_the_treasury() {
     let (public_key, signature) = sign_payload(&stranger_key(), "gift", "n-gift", "gift.nock", RECIPIENT);
     let line = LogLine {

@@ -216,8 +216,8 @@ impl AppState {
         Ok(self.lock()?.registry.lookup(name.trim()).cloned())
     }
 
-    /// True once the node has confirmed this name's payment, or the name
-    /// came from the previous registrar and needs no chain check.
+    /// True once the node has confirmed this name's payment, the name was
+    /// gifted by the treasury, or the name came from the previous registrar.
     pub fn chain_ready(&self, name: &str) -> Result<bool, RegisterError> {
         self.unavailable()?;
         let inner = self.lock()?;
@@ -555,6 +555,7 @@ impl AppState {
         let entry = next.lookup(name).cloned().expect("gifted name");
         inner.registry = next;
         inner.lines.push(line);
+        inner.verified.insert(name.to_string());
         Ok(entry)
     }
 
